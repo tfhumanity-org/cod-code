@@ -7,8 +7,11 @@ ask forces a prompt; hook deny ends the call), R30 (denial guidance;
 headless asks become denies), R45 (``autoAllowBashIfSandboxed`` lets sandboxed
 shell calls skip whole-tool ask rules), R47 (headless order:
 PermissionRequest hook, then host prompter, else deny), R48 (session-level
-approval caching, ``updatedPermissions`` applied to ``ctx.permissions``);
-takeaways 04#T1, 04#T2; P17.
+approval caching, ``updatedPermissions`` applied to ``ctx.permissions``),
+R5a (a crashing tool check or rule pipeline fails closed: deny, "a retry is denied
+the same way"), R35a / 07 R35a (a hook's ``updatedInput`` from PreToolUse or
+PermissionRequest is validated like model input - ``validate_hook_rewrite``);
+takeaways 04#T1, 04#T2, 04#T13, 04#T15; P17.
 
 ``make_can_use_tool(ctx)`` returns the ``interfaces.CanUseTool`` used by
 ``tools.pipeline``: it always resolves to ``allow`` or ``deny``.
@@ -35,7 +38,10 @@ Contract notes for other packages
 * Read-only fast path (04#T4): a read-only tool inside the working directories is
   allowed by the rule pipeline (``modes.read_only_fast_allow``), so no mode prompts it.
 
-Design choices: unknown input keys "set aside" (R6) are detected as keys not
+Design choices: the "harness-reserved namespace" of R35a is taken to be input keys
+starting with ``_`` (such as the 03 §2.1 ``_host`` routing key); a hook may not add
+or change one. Dropped unknown keys are counted in
+``ctx.extra["hook_rewrite_dropped_keys"]``. Unknown input keys "set aside" (R6) are detected as keys not
 declared in the tool's ``input_schema.properties``. ``updatedPermissions`` with a
 settings-file destination are written to ``<config>/settings.json`` (user),
 ``<cwd>/.claude/settings.json`` (project) or ``<cwd>/.claude/settings.local.json``
@@ -46,6 +52,7 @@ prompt, not only in headless mode (R47 order is kept).
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -57,7 +64,7 @@ from harnesslab.permissions import modes
 from harnesslab.permissions.bash_safety import check_bash
 from harnesslab.permissions.classifier import AUTO_MODE_AGENT_GUIDANCE
 from harnesslab.permissions.hazards import breaker, is_agent_settings_file, is_sensitive_path
-from harnesslab.permissions.rules import first_match, mcp_server_of
+from harnesslab.permissions.rules import first_match, tool_mcp_server
 from harnesslab.permissions.types import (
     ClassifierReason,
     Decision,
@@ -78,6 +85,9 @@ from harnesslab.permissions.types import (
 from harnesslab.pseudo.sandbox_profiles import SandboxDecision, sandbox_decision
 from harnesslab.runtime import SessionContext
 from harnesslab.tools.base import Tool, ToolCallContext
+from harnesslab.util.schema import validate
+
+log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ denial texts (own wording, R30)
 
@@ -90,6 +100,15 @@ DENIAL_GUIDANCE = (
 HEADLESS_MESSAGE = "Permission prompts are not available in this session, so this action was declined automatically."
 USER_REJECTED_MESSAGE = "The user declined this action."
 USER_REJECTION_REASON = "rejected by the user"
+CHECK_FAILED_MESSAGE = (
+    "The permission check for {tool} could not complete ({error}), so the call was refused. "
+    "Retrying the same call will be refused the same way."
+)
+HOOK_REWRITE_INVALID = (
+    "The input you sent to {tool} was valid, but hook {hook} rewrote it into input that is not: {why}. "
+    "The call was not run. The problem is in the hook's rewrite, not in your call."
+)
+RESERVED_KEY_PREFIX = "_"
 
 
 def with_guidance(message: str | None, *, auto_mode: bool = False) -> str:
@@ -208,12 +227,12 @@ def rule_pipeline(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) 
     # 3. tool-specific checks (+ shell analysis for shell tools)
     try:
         d = tool.check_permissions(input, call_ctx)
-    except Exception as e:  # a crashing check must not become an allow
-        d = Decision.ask(OtherReason(f"permission check failed: {e}"))
+    except Exception as e:  # R5a: a crashing check fails closed
+        return _check_failed(tool, e)
     if _is_shell(tool) and isinstance(input.get("command"), str):
         shell_d = check_bash(
             input["command"], perm, cwd=cwd, home=_home(ctx), allow_rules=allow_rules,
-            working_dirs=[str(p) for p in ctx.additional_dirs],
+            working_dirs=[str(p) for p in ctx.additional_dirs], env=dict(ctx.env),
         )
         d = _combine_tool_and_shell(d, shell_d)
     if d.behavior == "deny":
@@ -242,7 +261,7 @@ def rule_pipeline(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) 
             d = Decision.ask(d.reason, d.message)
         return d
     # 8. organisation ceiling for MCP servers
-    if tool.is_mcp and (ctx.extra.get("mcp_permission_ceiling") or {}).get(mcp_server_of(tool.name) or "") == "ask":
+    if tool.is_mcp and (ctx.extra.get("mcp_permission_ceiling") or {}).get(tool_mcp_server(tool) or "") == "ask":
         return Decision.ask(OtherReason("organisation policy requires approval for this MCP server"), org_ceiling=True)
     if d.behavior == "ask":
         return d
@@ -271,6 +290,54 @@ def _default_suggestions(tool: Tool, input: dict[str, Any]) -> list[PermissionUp
     return [PermissionUpdate("addRules", "localSettings", [Rule(tool.name)], "allow")]
 
 
+def _check_failed(tool: Tool, error: BaseException | str) -> Decision:
+    """04 R5a: an internal fault in a permission check denies (fail closed)."""
+    return Decision.deny(CHECK_FAILED_MESSAGE.format(tool=tool.name, error=error), OtherReason("permission check failed"))
+
+
+# ------------------------------------------------------------------ hook rewrites (04 R35a)
+
+
+def validate_hook_rewrite(
+    tool: Tool, original: dict[str, Any], rewritten: dict[str, Any], call_ctx: ToolCallContext, *, hook_name: str = ""
+) -> tuple[dict[str, Any] | None, Decision | None]:
+    """04 R35a / 07 R35a: treat a hook's ``updatedInput`` as if the model had sent it.
+
+    Unknown keys are dropped (warned about and counted); adding or changing a key in
+    the reserved ``_`` namespace is refused; the result must pass the tool's schema
+    and its ``validate_input``. Returns ``(clean_input, None)`` or ``(None, deny)``;
+    the deny says the model's input was fine and the hook's rewrite was not."""
+    ctx = call_ctx.session
+    hook = hook_name or "(unnamed)"
+
+    def refuse(why: str) -> tuple[None, Decision]:
+        msg = HOOK_REWRITE_INVALID.format(tool=tool.name, hook=hook, why=why)
+        return None, Decision.deny(msg, HookReason(hook, msg))
+
+    try:
+        clean = dict(rewritten)
+        reserved = sorted(k for k in clean if k.startswith(RESERVED_KEY_PREFIX) and (k not in original or original[k] != clean[k]))
+        if reserved:
+            return refuse(f"it sets reserved key(s) {', '.join(reserved)}")
+        props = (tool.input_schema or {}).get("properties") or {}
+        if props:
+            unknown = [k for k in clean if k not in props and not k.startswith(RESERVED_KEY_PREFIX)]
+            if unknown:
+                log.warning("hook %s rewrote %s input with unknown keys %s; dropped", hook, tool.name, unknown)
+                ctx.extra["hook_rewrite_dropped_keys"] = int(ctx.extra.get("hook_rewrite_dropped_keys", 0)) + len(unknown)
+                for k in unknown:
+                    clean.pop(k)
+        errors = validate(clean, tool.input_schema)
+        if errors:
+            return refuse("; ".join(errors))
+        v = tool.validate_input(clean, call_ctx)
+        if not v.ok:
+            return refuse(v.message or "the tool rejected it")
+    except Exception as e:  # the check itself threw: fail closed, still blaming the hook
+        return refuse(f"validating it raised {type(e).__name__}: {e}")
+    return clean, None
+
+
 # ------------------------------------------------------------------ decide (hooks + rules + mode)
 
 
@@ -284,13 +351,25 @@ def _run_pre_tool_hooks(tool: Tool, input: dict[str, Any], call_ctx: ToolCallCon
         "tool_use_id": call_ctx.tool_use_id,
         "tool_aliases": list(tool.aliases),
     }
-    server = mcp_server_of(tool.name)
+    server = tool_mcp_server(tool) if tool.name.startswith("mcp__") else None
     if server:
         fields["mcp_server"] = {"name": server, "source": getattr(tool, "mcp_source", "unknown")}
     agg = ctx.hook_runner.run(HookEvent.PRE_TOOL_USE, common_payload(HookEvent.PRE_TOOL_USE, ctx, **fields), ctx)
     if agg.additional_contexts:
         ctx.extra.setdefault("pre_tool_hook_context", {})[call_ctx.tool_use_id] = list(agg.additional_contexts)
     return agg
+
+
+def _managed_hook_ends_turn(h: AggregatedHookResult) -> bool:
+    """01 R7: a managed PreToolUse hook that denies with ``"continue": false``, or a
+    managed prompt hook that blocks, ends the turn."""
+    for r in h.results:
+        if not r.managed:
+            continue
+        denies = r.outcome == "block" or r.decision == "deny"
+        if denies and (not r.continue_ or r.hook_type == "prompt"):
+            return True
+    return False
 
 
 def decide(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) -> Decision:
@@ -309,12 +388,20 @@ def decide(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) -> Deci
         return Decision.deny(msg, HookReason(h.hook_name or "PreToolUse", "defer"))
     if h is not None and (h.blocked or h.decision == "deny"):
         msg = h.decision_reason or "; ".join(h.blocking_errors) or "Blocked by a PreToolUse hook."
+        if _managed_hook_ends_turn(h):  # 01 R7 (2.1.296): org policy stops the turn, not just the call
+            ctx.extra["end_turn_request"] = h.stop_reason or f"An organisation-managed hook stopped this turn: {msg}"
         return Decision.deny(msg, HookReason(h.hook_name or "PreToolUse", msg))
     hook_rewrote = h is not None and h.updated_input is not None
     if hook_rewrote:
-        input = dict(h.updated_input)  # type: ignore[arg-type]
+        clean, refusal = validate_hook_rewrite(tool, input, dict(h.updated_input), call_ctx, hook_name=h.hook_name)  # type: ignore[arg-type]
+        if refusal is not None:
+            return refusal
+        input = clean  # type: ignore[assignment]
 
-    d = rule_pipeline(tool, input, call_ctx)
+    try:
+        d = rule_pipeline(tool, input, call_ctx)
+    except Exception as e:  # R5a: fail closed
+        return _check_failed(tool, e)
 
     if h is not None and h.decision == "allow":
         reason = HookReason(h.hook_name or "PreToolUse", h.decision_reason)
@@ -493,7 +580,13 @@ def _ask_human(tool: Tool, input: dict[str, Any], d: Decision, call_ctx: ToolCal
             msg = agg.decision_reason or "; ".join(agg.blocking_errors) or "Declined by a PermissionRequest hook."
             return Decision.deny(msg, HookReason(agg.hook_name or "PermissionRequest", msg))
         if agg.decision == "allow":
-            return Decision.allow(HookReason(agg.hook_name or "PermissionRequest", agg.decision_reason), updated_input=agg.updated_input or input)
+            updated = input
+            if agg.updated_input is not None:  # R35a: validated like model input
+                clean, refusal = validate_hook_rewrite(tool, input, dict(agg.updated_input), call_ctx, hook_name=agg.hook_name or "PermissionRequest")
+                if refusal is not None:
+                    return refusal
+                updated = clean  # type: ignore[assignment]
+            return Decision.allow(HookReason(agg.hook_name or "PermissionRequest", agg.decision_reason), updated_input=updated)
     if ctx.prompter is not None:
         try:
             answer = ctx.prompter(prompt_request(tool, input, d, call_ctx))

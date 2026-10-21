@@ -103,7 +103,8 @@ metadata:
   | tool usage | Prefer dedicated file tools over the shell. How to use the todo tool, marking items done immediately. Issue independent calls in parallel. |
   | tone | No emojis unless asked. Concise. Cite `path:line`. No colon right before a tool call. |
 
-  The "task conduct" section MUST be omitted when an output style is active that does not opt to keep coding instructions. A "lean" model trait MAY replace all six with a single compact harness section.
+  The "task conduct" section MUST be omitted when an output style is active that does not opt to keep coding instructions. A "lean" model trait MAY replace all six with a single compact harness section. The default list above is unchanged in 2.1.304.
+- **R3a Browser-extension instructions placement** (since 2.1.302). The browser-extension (Claude in Chrome) instructions live in the shared, globally cached part of the prompt rather than in a session section. *Confidence: observed (changelog); exact placement not traced.*
 - **R4 Session sections.** The session (dynamic) part is a list of independently computed sections, each of which can be null for a given model or config. Topics include:
   - how to communicate with a user who sees only text output, not tool calls;
   - pronouns;
@@ -180,8 +181,14 @@ metadata:
 - **R18 Size limits.** Files over 4 MiB are skipped. A file over `max(40 000 chars, 5 % of the context window × bytes per token)` triggers a warning, as does a total over `max(120 000, …)`. Warnings MUST NOT truncate. *Confidence: observed.*
 - **R19 Conditional rules.** A rules file with `paths:` frontmatter (globs, with a trailing `/**` normalised away) MUST be deferred. It is loaded when a tool touches a matching path, matched with gitignore semantics. *Confidence: observed.*
 - **R20 Nested instruction files.** When a tool reads or writes a file, record its path. On the next turn, walk from that file's directory up to the cwd and emit `nested_memory` attachments for any instruction files found. Files that permissions deny become `withheld_memory`. *Confidence: observed.*
-- **R21 Exclusions.** The `claudeMdExcludes` setting holds globs that apply to User, Project and Local files. An excluded parent also excludes its imports. `CLAUDE_CODE_DISABLE_CLAUDE_MDS` disables loading entirely. AGENTS.md is detected but not loaded. *Confidence: observed (no load path found for AGENTS.md).*
-- **R21a Cross-tool instruction file.** A built-in, default-on extension loads the cross-tool `AGENTS.md` file, using the same discovery, precedence and placement as `CLAUDE.md`. It has three modes, selectable by setting: native file only; native file **or** `AGENTS.md` (the default, where a directory with no `CLAUDE.md` contributes its `AGENTS.md` instead); and both, de-duplicated when the contents match. Earlier builds only detected the file (for read and edit protection) and never loaded it. Confidence: observed.
+- **R21 Exclusions.** The `claudeMdExcludes` setting holds globs that apply to User, Project and Local files. An excluded parent also excludes its imports. `CLAUDE_CODE_DISABLE_CLAUDE_MDS` disables loading entirely. The core loader itself only detects AGENTS.md (for read and edit protection); loading is done by the extension in R21a. *Confidence: observed.*
+- **R21a Cross-tool instruction file.** A built-in, default-on extension loads the cross-tool `AGENTS.md` file, using the same discovery, precedence and placement as `CLAUDE.md`. Both `AGENTS.md` and `.claude/AGENTS.md` are discovery locations. The mode is the extension's user-config option `instructionFiles` (shown as "Project instructions"), with **four** values:
+  - `claude-md`: native files only;
+  - `claude-md-or-agents-md` (default): a directory with no `CLAUDE.md` contributes its `AGENTS.md` instead;
+  - `claude-md-and-agents-md`: both, de-duplicated when the contents match;
+  - `managed-only`: project and user instruction files are dropped entirely, and only the org-managed `CLAUDE.md` content and memory remain.
+
+  Earlier builds only detected the file and never loaded it. (Corrected in 2.1.304 revision: the earlier spec listed three modes and did not name the key; all four modes are already present in 2.1.299.) *Confidence: observed.*
 
 ### Auto-memory
 - **R22 Location.** The default location is `<configDir>/projects/<sanitized canonical git root>/memory/`. It can be overridden by the `autoMemoryDirectory` setting, read from policy, then flag, then trusted local or project settings, then user settings. *Confidence: observed.*
@@ -368,7 +375,7 @@ def skill_listing(skills, window=200_000, frac=0.01):
 | Plan-mode reminder | every 5 turns; full every 5th |
 | Skill listing budget | window × 4 × 0.01 chars; 1536 per description |
 | Env vars | `CLAUDE_CODE_SIMPLE`, `CLAUDE_CODE_DISABLE_CLAUDE_MDS`, `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS`, `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `CLAUDE_CODE_REMOTE_MEMORY_DIR`, `CLAUDE_MEMORY_STORES`, `CLAUDE_CODE_DISABLE_ATTACHMENTS`, `CLAUDE_CODE_TODO_REMINDER_MODE`, `CLAUDE_CODE_TOTAL_TOKENS_REMINDER[_BUDGET]`, `CLAUDE_CODE_ENABLE_TOKEN_USAGE_ATTACHMENT`, `SLASH_COMMAND_TOOL_CHAR_BUDGET` |
-| Settings | `includeGitInstructions`, `claudeMdExcludes`, `autoMemoryDirectory`, `autoMemoryEnabled`, `language`, `skillListingBudgetFraction`, `skillListingMaxDescChars`, policy `claudeMd` |
+| Settings | `instructionFiles` (built-in extension user config), `includeGitInstructions`, `claudeMdExcludes`, `autoMemoryDirectory`, `autoMemoryEnabled`, `language`, `skillListingBudgetFraction`, `skillListingMaxDescChars`, policy `claudeMd` |
 
 ## 6. Rationale
 
@@ -394,6 +401,7 @@ def skill_listing(skills, window=200_000, frac=0.01):
 - **T10 Model-dependent prompt.** Key lean prompts, system-turn support, communication sections and reminder cadence on model traits. A section returns null rather than branching inside its prose.
 - **T11 Keep rare procedures out of the system prompt.** Git/PR procedure goes in the shell tool description, plan-mode procedure in reminders, and skills in on-demand bodies. The system prompt holds durable judgment rules.
 - **T12 Tell the model its token budget.** Show remaining tokens explicitly and say that compaction exists, which prevents agents rushing to finish out of context anxiety.
+- **T13 Let administrators narrow instruction sources.** Besides choosing which instruction-file conventions to read, offer a mode that ignores repository and user instruction files and keeps only managed ones, for locked-down deployments.
 
 ## 8. Uncertainties
 
@@ -401,6 +409,6 @@ def skill_listing(skills, window=200_000, frac=0.01):
 - Several session sections are delivered by remote configuration, and their content was not available.
 - The full text of the memory-section formatter and the SDK static-memory section was not reviewed.
 - Which attachments are re-emitted after compaction is only partly known.
-- *(Corrected in spec revision 2.)* An AGENTS.md loader does exist. See R21a. The first analysis missed it because it is delivered as a built-in plugin rather than in the core instruction loader.
+- *(Corrected in spec revision 2.)* An AGENTS.md loader does exist. See R21a. The first analysis missed it because it is delivered as a built-in plugin rather than in the core instruction loader. *(Corrected again for 2.1.304.)* The mode key is `instructionFiles` and it has four values, including `managed-only`; exactly which managed sources `managed-only` keeps beyond the managed `CLAUDE.md` and memory was not traced.
 - The scoring of the index-based memory search and its relevance floor are unknown.
 - Whether the desktop host actually uses the section and compose override seams is unverified.

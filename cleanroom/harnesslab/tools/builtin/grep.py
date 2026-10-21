@@ -11,6 +11,10 @@ Design choice: uses ``rg`` when on PATH, else a pure-Python ``re`` walker with
 the same output modes, so tests run anywhere. ``ctx.extra["grep_backend"] =
 "python"`` (or env ``HARNESSLAB_GREP_BACKEND=python``) forces the fallback.
 
+03 R36a (since 2.1.301): ripgrep exiting abnormally (status other than 0 / 1, killed
+by a signal, or timing out) *before producing any output* is a tool error saying the
+search failed, never "No matches found"; output it produced before failing is kept.
+
 Other design choices (spec silent)
 ----------------------------------
 * Default ``output_mode`` is ``files_with_matches``; in ``content`` mode line
@@ -250,9 +254,16 @@ class GrepTool(Tool):
         pattern = input["pattern"]
         args += ["-e", pattern] if pattern.startswith("-") else [pattern]
         args.append(base)
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=RG_TIMEOUT_S, errors="replace")
-        if proc.returncode not in (0, 1):
-            raise RuntimeError(f"ripgrep failed: {proc.stderr.strip()}")
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=RG_TIMEOUT_S, errors="replace")
+        except subprocess.TimeoutExpired as e:
+            partial = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            if not partial.strip():
+                raise RuntimeError(f"The search failed: ripgrep timed out after {RG_TIMEOUT_S} s; this is not an empty result.") from e
+            proc = subprocess.CompletedProcess(args, 2, partial, "")
+        if proc.returncode not in (0, 1) and not proc.stdout.strip():  # 03 R36a
+            why = proc.stderr.strip() or f"exit status {proc.returncode}"
+            raise RuntimeError(f"The search failed (ripgrep: {why}); this is not an empty result.")
         lines = proc.stdout.splitlines()
         if mode == "count" and os.path.isfile(base):
             lines = [f"{base}:{ln}" for ln in lines]

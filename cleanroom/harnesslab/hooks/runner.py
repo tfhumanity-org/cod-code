@@ -24,6 +24,11 @@ Implements spec 04 §2.6-§2.9, R31-R40 and §4.7; takeaway 04#T9.
   (R40).
 * 07 R35 callback hooks: a host's ``hook_callback`` is wired as a ``callback``
   ``HookSpec`` whose function returns the same JSON shape as command stdout.
+* 04 R34 / 07 R35a (2.1.302): at most ``MAX_CONCURRENT_MODEL_HOOKS`` (12) prompt or
+  agent hooks of one event run at once; the rest queue. Command hooks are not capped.
+* 04 R33b (2.1.304): hook output over 1 MiB (``HOOK_OUTPUT_CAP_BYTES``) is not passed
+  on; it is replaced by a short note. The spec saw this on the plugin hook path; here
+  it applies to every command/http hook's stdout and stderr (design choice).
 
 Design choices: a ``callback`` / ``prompt`` / ``http`` hook that times out keeps
 running in a daemon thread (Python cannot kill threads) but its result is
@@ -71,6 +76,10 @@ from harnesslab.types import ErrorKind, Message
 log = logging.getLogger(__name__)
 
 CLASSIFIER_CONTEXT_CAP = 2000  # UTF-16 code units (04 R40)
+MAX_CONCURRENT_MODEL_HOOKS = 12  # prompt/agent hooks per event (04 R34, since 2.1.302)
+MODEL_HOOK_TYPES = ("prompt", "agent")
+HOOK_OUTPUT_CAP_BYTES = 1024 * 1024  # 04 R33b
+HOOK_OUTPUT_TOO_LARGE = "(hook printed {size} bytes, more than the {cap} bytes that are forwarded; output dropped)"
 SESSION_END_TIMEOUT_MAX_S = 60.0
 #: Events whose command hooks receive ``CLAUDE_ENV_FILE`` (04 R38).
 ENV_FILE_EVENTS = {HookEvent.SESSION_START, HookEvent.CWD_CHANGED, HookEvent.FILE_CHANGED}
@@ -334,6 +343,14 @@ def _interpret(spec: HookSpec, event: HookEvent, code: int, stdout: str, stderr:
     return HookExecResult("notice", msg)
 
 
+def cap_hook_output(text: str) -> str:
+    """04 R33b: output larger than 1 MiB is replaced by a short note."""
+    size = len(text.encode("utf-8", errors="replace"))
+    if size <= HOOK_OUTPUT_CAP_BYTES:
+        return text
+    return HOOK_OUTPUT_TOO_LARGE.format(size=size, cap=HOOK_OUTPUT_CAP_BYTES)
+
+
 def _run_with_timeout(fn: Callable[[], HookExecResult], timeout: float) -> HookExecResult | None:
     """Run ``fn`` in a daemon thread; ``None`` on timeout (the thread is abandoned)."""
     box: dict[str, Any] = {}
@@ -443,14 +460,24 @@ class HookRunner:
             for h in specs:
                 if h.once:
                     self._once_fired.add(h.dedupe_key())
-        # every hook sees its own copy of the *same original* input (R34)
-        with ThreadPoolExecutor(max_workers=min(len(specs), 16)) as pool:
-            futures = [pool.submit(self.run_one, h, event, copy.deepcopy(payload), ctx) for h in specs]
+        # every hook sees its own copy of the *same original* input (R34); model-backed
+        # hooks share a per-event gate of MAX_CONCURRENT_MODEL_HOOKS, the rest queue
+        gate = threading.BoundedSemaphore(MAX_CONCURRENT_MODEL_HOOKS)
+        with ThreadPoolExecutor(max_workers=min(len(specs), 64)) as pool:
+            futures = [pool.submit(self._run_gated, gate, h, event, copy.deepcopy(payload), ctx) for h in specs]
             results = [f.result() for f in futures]
         agg = merge(results)
         if event == HookEvent.POST_TOOL_USE and agg.classifier_context:
             ctx.extra.setdefault("classifier_context", []).append(agg.classifier_context)
         return agg
+
+    def _run_gated(
+        self, gate: threading.BoundedSemaphore, spec: HookSpec, event: HookEvent, payload: dict[str, Any], ctx: SessionContext
+    ) -> HookExecResult:
+        if spec.type not in MODEL_HOOK_TYPES or spec.is_async or spec.async_rewake:
+            return self.run_one(spec, event, payload, ctx)
+        with gate:
+            return self.run_one(spec, event, payload, ctx)
 
     def run_one(self, spec: HookSpec, event: HookEvent, payload: dict[str, Any], ctx: SessionContext) -> HookExecResult:
         if spec.is_async or spec.async_rewake:
@@ -458,6 +485,7 @@ class HookRunner:
             return HookExecResult("ok", specific={"async": True}, hook_name=_hook_name(spec))
         r = self._execute(spec, event, payload, ctx)
         r.hook_name = r.hook_name or _hook_name(spec)
+        r.managed, r.hook_type = spec.managed, spec.type
         return r
 
     def _run_async(self, spec: HookSpec, event: HookEvent, payload: dict[str, Any], ctx: SessionContext) -> None:
@@ -523,7 +551,7 @@ class HookRunner:
             return _timeout_result(spec, event, timeout)
         except OSError as e:
             return _interpret(spec, event, 1, "", f"Could not start hook: {e}")
-        return _interpret(spec, event, proc.returncode, proc.stdout, proc.stderr)
+        return _interpret(spec, event, proc.returncode, cap_hook_output(proc.stdout or ""), cap_hook_output(proc.stderr or ""))
 
     def _run_callback(self, spec: HookSpec, event: HookEvent, payload: dict[str, Any]) -> HookExecResult:
         assert spec.callback is not None, "callback hook without a function"
@@ -611,8 +639,8 @@ class HookRunner:
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - allowlisted above
-                body = resp.read().decode("utf-8", errors="replace")
-                return _interpret(spec, event, 0, body, "")
+                body = resp.read(HOOK_OUTPUT_CAP_BYTES + 1).decode("utf-8", errors="replace")
+                return _interpret(spec, event, 0, cap_hook_output(body), "")
         except urllib.error.HTTPError as e:
             return _interpret(spec, event, 1, "", f"HTTP hook returned {e.code}.")
 

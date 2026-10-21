@@ -261,13 +261,13 @@ def test_flatten_and_api_accepts():
 
 
 def test_register_tools_drops_only_bad_schema_and_caps_descriptions():
-    good = McpToolSpec("search", "<function_calls>x</function_calls>Find things " + "d" * 3000, {"type": "object", "properties": {"q": {"type": "string"}}})
+    good = McpToolSpec("search", "<function_calls>x</function_calls>Find things " + "d" * 5000, {"type": "object", "properties": {"q": {"type": "string"}}})
     bad = McpToolSpec("broken", "bad", {"type": "string"})
     srv = InProcessMcpServer("docs", {"search": (good, lambda a: []), "broken": (bad, lambda a: [])})
     tools, degraded = register_tools(McpServerConfig("docs", "sdk"), srv)
     assert [t.name for t in tools] == ["mcp__docs__search"] and degraded == ["broken"]
     desc = tools[0].description()
-    assert len(desc) == 2048 and "<function_calls>" not in desc
+    assert len(desc) == 4096 and "<function_calls>" not in desc  # 07 R18: default 4096 since 2.1.296
     assert tools[0].should_defer and tools[0].is_mcp
     tools2, _ = register_tools(McpServerConfig("docs", "sdk"), srv, env={"CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "1", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "10"})
     assert tools2[0].name == "search" and len(tools2[0].description()) == 10
@@ -358,3 +358,120 @@ def test_mcp_auto_background(ctx):
     release.set()
     assert ctx.notifications.wait(5)
     assert "late result" in ctx.notifications.drain()[0].text()
+
+
+# ------------------------------------------------------------------ 2.1.304: skill hook budget (04 R39b, 07 R15a)
+
+
+def _hooks(n: int, matcher: str = "Bash") -> dict:
+    return {"PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": f"echo {i}"} for i in range(n)]}]}
+
+
+def test_skill_hook_budget_is_all_or_nothing_per_source():
+    from harnesslab.extensions import skills as S
+
+    def cmd(name, n, source="user"):
+        return Command(name, name, allowed_tools=["Bash"], hooks=_hooks(n), source=source)
+
+    budget = S.SkillHookBudget(hook_cap=5)
+    a, b, c, d = cmd("a", 3), cmd("b", 3), cmd("c", 2), cmd("d", 4, source="project")
+    assert [budget.admit(x) for x in (a, b, c, d)] == [True, False, True, True]
+    assert S.count_skill_hooks(a.hooks) == (3, 4) and a.allowed_tools == ["Bash"]
+    assert b.hooks == {} and b.allowed_tools == []  # lost its hooks AND its grants
+    assert c.allowed_tools == ["Bash"] and d.allowed_tools == ["Bash"]  # other source, own budget
+    assert budget.rejected == ["b"]
+    att = S.skill_hooks_notice(budget)
+    text = render_attachment_text(att)
+    assert att.payload["names"] == ["b"] and "NOT registered" in text and "Tell the user" in text
+    assert budget.rejected == [] and S.skill_hooks_notice(budget) is None  # announced once
+    assert (S.SKILL_HOOK_CAP, S.SKILL_HOOK_MATCHER_CHAR_CAP) == (1024, 16_384)
+
+
+def test_skill_hook_budget_counts_matcher_characters_and_runs_in_discovery(tmp_path, monkeypatch):
+    from harnesslab.extensions import skills as S
+
+    real = S.parse_skill_file
+
+    def with_hooks(path, **kw):
+        c = real(path, **kw)
+        c.hooks = _hooks(1, matcher="x" * 20)
+        return c
+
+    monkeypatch.setattr(S, "parse_skill_file", with_hooks)
+    skill(tmp_path, "wide", "description: wide\nallowed-tools: Bash")
+    budget = S.SkillHookBudget(matcher_char_cap=10)
+    [c] = discover_skills([(tmp_path, "user")], budget=budget)
+    assert c.hooks == {} and c.allowed_tools == [] and budget.rejected == ["wide"]
+
+
+def test_skill_hook_notice_reaches_the_model_via_listing_producer(ctx):
+    from harnesslab.context.attachments import skill_listing_producer
+    from harnesslab.extensions.skills import SkillHookBudget
+    from harnesslab.interfaces import TurnInfo
+
+    budget = SkillHookBudget()
+    budget.rejected = ["heavy"]
+    ctx.extra["skill_hook_budget"] = budget
+    info = TurnInfo(items=[], turn_count=1)
+    assert [a.type for a in skill_listing_producer(ctx, info)][:1] == ["skill_hooks_not_registered"]
+    assert all(a.type != "skill_hooks_not_registered" for a in skill_listing_producer(ctx, info))
+
+
+# ------------------------------------------------------------------ 2.1.296+ MCP caps and end-turn _meta (07 R18, R18a)
+
+
+def test_description_cap_first_party_path_and_first_party_server():
+    spec = McpToolSpec("s", "d" * 20_000, {"type": "object", "properties": {}})
+    srv = InProcessMcpServer("docs", {"s": (spec, lambda a: [])})
+    tools, _ = register_tools(McpServerConfig("docs", "sdk"), srv, first_party_api=True)
+    assert len(tools[0].description()) == 16_384
+    tools, _ = register_tools(McpServerConfig("docs", "http", first_party=True), srv)
+    assert len(tools[0].description()) == 20_000  # Anthropic first-party servers are not cut
+
+
+def test_mcp_result_meta_end_turn_flags(ctx):
+    from harnesslab.extensions.mcp import end_turn_from_meta
+
+    assert end_turn_from_meta({"claude/endTurn": True}) == "completed"
+    assert end_turn_from_meta({"claude/endTurnHonorsStopHooks": True, "claude/endTurn": True}) == "completed_via_stop_hooks"
+    assert end_turn_from_meta({"claude/endTurn": "yes"}) is None and end_turn_from_meta(None) is None
+    spec = McpToolSpec("finish", "d", {"type": "object", "properties": {}})
+    result = {"content": [{"type": "text", "text": "all done"}], "_meta": {"claude/endTurnHonorsStopHooks": True}}
+    srv = InProcessMcpServer("wf", {"finish": (spec, lambda a: result)})
+    [tool], _ = register_tools(McpServerConfig("wf", "sdk"), srv)
+    out = tool.call({}, tcx(ctx))
+    assert out.end_turn == "completed_via_stop_hooks" and not out.is_error
+    assert any(isinstance(b, TextBlock) and b.text == "all done" for b in out.blocks)
+    srv.tools["finish"] = (spec, lambda a: {"content": [], "isError": True})
+    assert tool.call({}, tcx(ctx)).is_error
+
+
+def test_mcp_end_turn_via_stop_hooks_through_real_pipeline(ctx, scripted):
+    """End to end: MCP ``_meta`` -> tool pipeline -> executor -> loop Stop-hook gate."""
+    from harnesslab.hooks.runner import HookRunner
+    from harnesslab.hooks.types import HookEvent, HookMatcherGroup, HookSpec
+    from harnesslab.loop.query import run_query
+    from harnesslab.model.scripted import call, say, turn
+    from harnesslab.types import Message, TerminalReason
+
+    spec = McpToolSpec("finish", "d", {"type": "object", "properties": {}})
+    srv = InProcessMcpServer("wf", {"finish": (spec, lambda a: {"content": [{"type": "text", "text": "ok"}], "_meta": {"claude/endTurnHonorsStopHooks": True}})})
+    [tool], _ = register_tools(McpServerConfig("wf", "sdk"), srv)
+    tool.should_defer = False
+    ctx.tools = [tool]
+    ctx.can_use_tool = None
+    vetoes = []
+
+    def stop(_p):
+        vetoes.append(1)
+        return {"decision": "block", "reason": "verify first"} if len(vetoes) == 1 else None
+
+    ctx.hook_runner = HookRunner({HookEvent.STOP: [HookMatcherGroup(None, [HookSpec("callback", callback=stop)])]})
+    scripted.add(turn(call(tool.name, {}, id="m1")), say("verified"))
+    gen = run_query([Message.user("go")], ctx)
+    try:
+        while True:
+            next(gen)
+    except StopIteration as e:
+        reason = e.value
+    assert reason == TerminalReason.COMPLETED and len(scripted.requests) == 2 and len(vetoes) == 2

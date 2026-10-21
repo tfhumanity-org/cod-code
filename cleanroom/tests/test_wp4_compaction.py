@@ -414,3 +414,80 @@ def test_reinjection_plan_tasks_mcp_deferred(ctx):
     ctx.tools = [SimpleNamespace(name="WebFetch", should_defer=True)]
     types = [a.type for a in R.build_reinjection(ctx, [(str(plan), None)], [])]
     assert types == ["plan_file_reference", "plan_mode", "task_status", "mcp_instructions", "deferred_tools_delta"]
+
+
+# ------------------------------------------------------------------ 2.1.296-2.1.304 window resolution (05 R5, R5a, §4.10)
+
+
+def test_canonical_model_spellings():
+    for spelling in ("claude-x-9", "claude-x-9-20260101", "claude-x-9[1m]", "us.anthropic.claude-x-9-20260101-v1:0", "claude-x-9@20260101"):
+        assert T.canonical_model(spelling) == "claude-x-9"
+
+
+def test_per_model_setting_then_top_level_then_auto():
+    s = Settings.from_dict({"modelSettings": {"claude-x-9": {"autoCompactWindow": 300_000}}, "autoCompactWindow": 150_000})
+    w = T.resolve_window({}, s, model_id="claude-x-9-20260101[1m]", model_window=1_000_000)
+    assert (w.window, w.source) == (300_000, "settings")
+    assert T.resolve_window({}, s, model_id="other", model_window=200_000).window == 150_000
+    auto = Settings.from_dict({"modelSettings": {"claude-x-9": {"autoCompactWindow": "auto"}}, "autoCompactWindow": "auto"})
+    assert T.resolve_window({}, auto, model_id="claude-x-9", model_window=200_000).source == "auto"
+    clamp = Settings.from_dict({"autoCompactWindow": 5_000})
+    assert T.resolve_window({}, clamp, model_id="m", model_window=200_000).window == 100_000  # [100k, 1M]
+
+
+def test_unknown_model_gets_conservative_window_unless_disabled():
+    w = T.resolve_window({}, Settings(), model_id="gateway/custom", model_window=0)
+    assert (w.window, w.source) == (T.UNKNOWN_MODEL_WINDOW, "unknown-model") and w.window < 200_000
+    big = Settings.from_dict({"autoCompactWindow": 500_000})
+    assert T.resolve_window({}, big, model_id="gateway/custom", model_window=0).window == T.UNKNOWN_MODEL_WINDOW
+    off = {"CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1"}
+    assert T.resolve_window(off, Settings(), model_id="gateway/custom", model_window=0).window == 200_000
+
+
+def test_agent_ceiling_applies_unless_env_override_won():
+    s = Settings.from_dict({"autoCompactWindow": 180_000})
+    w = T.resolve_window({}, s, model_id="m", model_window=200_000, agent_ceiling=120_000)
+    assert (w.window, w.source) == (120_000, "agent-ceiling")
+    assert T.resolve_window({}, s, model_id="m", model_window=200_000, agent_ceiling=500_000).window == 180_000
+    env = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"}
+    assert T.resolve_window(env, s, model_id="m", model_window=200_000, agent_ceiling=120_000).window == 400_000
+
+
+def test_agent_definition_parses_auto_compact_window(tmp_path):
+    from harnesslab.agents.definitions import AgentDefinitionError, parse_agent_file
+
+    p = tmp_path / "chatty.md"
+    p.write_text("---\nname: chatty\ndescription: d\nautoCompactWindow: 120000\n---\nbody")
+    assert parse_agent_file(p, "project").auto_compact_window == 120_000
+    p.write_text("---\nname: chatty\ndescription: d\nautoCompactWindow: auto\n---\nbody")
+    assert parse_agent_file(p, "project").auto_compact_window is None
+    p.write_text("---\nname: chatty\ndescription: d\nautoCompactWindow: lots\n---\nbody")
+    with pytest.raises(AgentDefinitionError):
+        parse_agent_file(p, "project")
+
+
+# ------------------------------------------------------------------ 2.1.304: tools used before the summary (05 R19)
+
+
+def test_continuation_always_carries_tools_used_element():
+    empty = S.continuation_message("S", "/t", auto=False)
+    assert "<tools-used-before-summary></tools-used-before-summary>" in empty.text()
+    m = S.continuation_message("S", "/t", auto=True, tools_used=["Read", "Bash", "Read"])
+    assert "<tools-used-before-summary>Bash, Read</tools-used-before-summary>" in m.text()
+
+
+def test_tools_used_accumulate_across_compactions(ctx):
+    items = [
+        Message.user("go"),
+        Message.assistant([ToolUseBlock("t1", "Read", {}), ToolUseBlock("t2", "mcp__srv__x", {})]),
+        Message.user([ToolResultBlock("t1", "ok"), ToolResultBlock("t2", "ok")]),
+        Message.assistant([TextBlock("done")]),
+    ]
+    assert S.tools_used_before(items) == ["Read", "mcp__srv__x"]
+    first = S.compact(items, ctx, trigger="manual", summarize_fn=lambda m, i: "<summary>one</summary>")
+    cont = next(x for x in first.items if isinstance(x, Message) and x.is_compact_summary)
+    assert "<tools-used-before-summary>Read, mcp__srv__x</tools-used-before-summary>" in cont.text()
+    later = [*first.items, Message.assistant([ToolUseBlock("t3", "Bash", {})]), Message.user([ToolResultBlock("t3", "ok")]), Message.assistant([TextBlock("x")])]
+    second = S.compact(later, ctx, trigger="manual", summarize_fn=lambda m, i: "<summary>two</summary>")
+    cont2 = next(x for x in second.items if isinstance(x, Message) and x.is_compact_summary)
+    assert "<tools-used-before-summary>Bash, Read, mcp__srv__x</tools-used-before-summary>" in cont2.text()

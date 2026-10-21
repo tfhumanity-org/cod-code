@@ -37,10 +37,10 @@ from typing import Any, Iterator, Mapping
 
 from harnesslab.agents.notifications import NotificationQueue
 from harnesslab.agents.tasks import TaskRegistry
-from harnesslab.config import Settings, env_truthy
+from harnesslab.config import Settings, env_int, env_truthy
 from harnesslab.hooks.types import HookEvent
 from harnesslab.interfaces import PermissionPrompter
-from harnesslab.loop.state import QueryDeps, QueryParams
+from harnesslab.loop.state import DEFAULT_STOP_HOOK_BLOCK_CAP, QueryDeps, QueryParams
 from harnesslab.model.base import Model
 from harnesslab.permissions.types import PermissionMode
 from harnesslab.runtime import SessionContext
@@ -102,10 +102,11 @@ def create_session_context(
     if checkpointing_enabled(ctx):
         ctx.file_history = FileHistory(ctx.file_history_dir, enabled=persist)
     if skills is None:
-        from harnesslab.extensions.skills import discover_skills, session_skill_roots
+        from harnesslab.extensions.skills import SkillHookBudget, discover_skills, session_skill_roots
 
+        budget = ctx.extra.setdefault("skill_hook_budget", SkillHookBudget())  # 04 R39b, per session
         try:
-            skills = discover_skills(session_skill_roots(ctx.cwd, ctx.config_dir, ctx.additional_dirs))
+            skills = discover_skills(session_skill_roots(ctx.cwd, ctx.config_dir, ctx.additional_dirs), budget=budget)
         except Exception:  # a broken skill directory must not stop the session
             skills = []
     ctx.skills = list(skills)
@@ -147,6 +148,7 @@ class Engine:
             query_source="sdk" if c.is_sdk else "main",
             is_interactive=c.is_interactive,
             keep_partial_on_abort=c.is_sdk or bool(c.settings.get("keepPartialMessageOnAbort", False)),
+            stop_hook_block_cap=env_int(c.env, "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", DEFAULT_STOP_HOOK_BLOCK_CAP, lo=1),  # 01 R6
         )
 
     def submit(self, prompt: str) -> Iterator[LoopEvent]:

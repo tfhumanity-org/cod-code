@@ -107,11 +107,12 @@ def midturn_input_text(texts: list[str]) -> str:
 
 
 def stop_hook_cap_warning(cap: int) -> str:
-    """01 R6: shown to the user when Stop hooks kept blocking ``cap`` times in a row."""
+    """01 R6: shown to the user when Stop hooks kept blocking more than ``cap`` times in a row."""
     return (
-        f"Stop hooks blocked the end of this turn {cap} times in a row, so the turn was "
+        f"Stop hooks blocked the end of this turn more than {cap} times in a row, so the turn was "
         "ended anyway. Hook authors: check the `stop_hook_active` field of the hook input "
-        "and let the turn finish when it is true, to avoid endless continuation."
+        "and let the turn finish when it is true, to avoid endless continuation. The limit can "
+        "be raised with CLAUDE_CODE_STOP_HOOK_BLOCK_CAP."
     )
 
 

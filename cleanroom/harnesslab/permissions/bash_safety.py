@@ -775,6 +775,7 @@ def check_bash(
     home: str,
     allow_rules: list[Rule] | None = None,
     working_dirs: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> Decision:
     """04 §4.3 ``check_bash``: per-subcommand decisions, worst severity wins,
     ``SubcommandResultsReason`` attached.
@@ -813,12 +814,12 @@ def check_bash(
         if (r := _rule_decision(c, deny_rules)) is not None:
             results.append(Decision.deny(f"Denied by rule {r}", RuleReason(r)))
         elif c.name in ("rm", "rmdir") and any(
-            is_dangerous_removal_target(t, cwd=cwd, home=home) for t in _removal_targets(c) or [""]
+            is_dangerous_removal_target(t, cwd=cwd, home=home, env=env) for t in _removal_targets(c) or [""]
         ):
             results.append(
                 Decision.ask(
                     SafetyCheckReason(
-                        f"'{c.text}' could remove a system, home or workspace directory (or an empty variable path).",
+                        f"'{c.text}' could remove a system, home, workspace or mounted-drive directory (or an empty variable path).",
                         classifier_approvable=True,
                         circuit_breaker="dangerousRemoval",
                     )

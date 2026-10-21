@@ -225,3 +225,38 @@ def test_thinking_only_assistant_not_cacheable_in_request(ctx):
     items = [Message.user("q"), Message.assistant([ThinkingBlock("t", "sig")]), Message.user("more")]
     req = build_model_request(LoopState(items), ctx, QueryParams())
     assert _marks(req.messages) == [2]
+
+
+# ------------------------------------------------------------------ 2.1.304: TTL refinements (01 R44, R44a)
+
+
+def test_ttl_agent_1h_needs_permission_and_bedrock_switch():
+    s = Settings()
+    assert choose_ttl({}, s, query_source="subagent", is_subscriber=False, agent_ttl="1h", allow_1h=False) == "5m"
+    assert choose_ttl({}, s, query_source="subagent", is_subscriber=False, agent_ttl="5m", allow_1h=False) == "5m"
+    env = {"ENABLE_PROMPT_CACHING_1H_BEDROCK": "1"}
+    assert choose_ttl(env, s, query_source="subagent", is_subscriber=False, provider="bedrock") == "1h"
+    assert choose_ttl(env, s, query_source="subagent", is_subscriber=False, provider="vertex") == "5m"
+    assert choose_ttl(env, s, query_source="subagent", is_subscriber=False) == "5m"
+
+
+def test_messages_ttl_override_splits_system_and_message_breakpoints(ctx):
+    from harnesslab.api.caching import messages_ttl
+    from harnesslab.model.base import SystemBlock
+
+    assert messages_ttl({"CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL": "5m"}, "1h") == "5m"
+    assert messages_ttl({"CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL": "1h"}, "1h") == "1h"  # only 5m is accepted
+    assert messages_ttl({}, "1h") == "1h"
+
+    class Prompt:
+        def build(self, ctx, tools):
+            return [SystemBlock("stable", {"type": "ephemeral", "scope": "global"}), SystemBlock("dynamic", None)]
+
+    ctx.extra["is_subscriber"] = True
+    ctx.model_id = "claude-new"
+    ctx.env = {"CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL": "5m"}
+    req = build_model_request(LoopState([Message.user("hi")]), ctx, QueryParams(), system_prompt=Prompt())
+    assert req.messages[-1]["content"][-1]["cache_control"]["ttl"] == "5m"
+    assert req.system[0].cache_control["ttl"] == "1h" and req.system[1].cache_control is None
+    assert EXTENDED_TTL_BETA in req.betas  # still sent: the system TTL is 1 h
+    assert req.metadata["cache_ttl"] == {"system": "1h", "messages": "5m"}

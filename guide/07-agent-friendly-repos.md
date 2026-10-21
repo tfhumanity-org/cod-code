@@ -1,7 +1,7 @@
 # 07 — Agent-friendly repositories
 
-> Behaviour described here is as of Claude Code CLI **2.1.295** (desktop app 2.31226.1) and may change in later builds.
-> Citations point into `spec/`: `[02 R19]` = requirement R19 of `spec/02-*.md`; `[03#T11]` = takeaway T11; `[08 §4.5]` = section 4.5; `[Δ35]` = item 35 of `spec/CHANGES-2.1.236-to-2.1.295.md`; `P16` = top pattern 16 in `spec/INDEX.md`. "(inferred)" marks advice derived from harness behaviour rather than stated in the spec.
+> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
+> Citations point into `spec/`: `[02 R19]` = requirement R19 of `spec/02-*.md`; `[03#T11]` = takeaway T11; `[08 §4.5]` = section 4.5; `[Δ35]` = item 35 of `spec/CHANGES-2.1.236-to-2.1.295.md`; `P16` = top pattern 16 in `spec/INDEX.md`. "(inferred)" marks advice derived from harness behaviour rather than stated in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
 
 This chapter is about the repository rather than the prompt. The harness has hard limits: a 2-minute default shell timeout, 25k-token reads, a fresh shell per command, spill files, and a CI poller that dedupes by check name. A repo built with those limits in mind gets better results from every session, with no prompt engineering.
 
@@ -17,7 +17,7 @@ This chapter is about the repository rather than the prompt. The harness has har
 ## 1. Instructions the harness actually loads
 
 - **Where they live.** CLAUDE.md, `.claude/CLAUDE.md`, `.claude/rules/**/*.md` and CLAUDE.local.md load from the filesystem root down to the cwd [02 R15].
-  - Projects with no CLAUDE.md get their **AGENTS.md** loaded by default [02 R21a] [Δ26]. One file can serve several agent tools.
+  - Directories with no CLAUDE.md get their **AGENTS.md** (or `.claude/AGENTS.md`) loaded by default [02 R21a] [Δ26]. One file can serve several agent tools. Be aware that an organisation can set `instructionFiles` to `managed-only`, in which case no repo instruction file loads at all [02 R21a].
   - Imports with `@path` work up to 5 levels deep [02 R17].
 - **Scale for monorepos.**
   - A rules file with `paths:` frontmatter loads only when the agent touches a matching path [02 R19].
@@ -58,7 +58,7 @@ The harness is built to tolerate formatters:
    - Each formatted file then differs from what the agent last saw, so expect stale-edit warnings or an extra Read on files that are edited repeatedly (inferred from [03 R19]).
    - Hooks run **outside** the sandbox [04 R39], with a 600 s timeout [04 R36].
 3. **Lint feedback via a hook that exits with code 2.** The hook's stderr is fed to the model as a blocking message [04 R33]. Keep that stderr short and actionable: file, line, rule, fix.
-4. **A Stop hook as the final gate.** "Don't finish while lint fails." After 8 consecutive blocks the turn ends anyway, with a warning to hook authors [01 R6]. A gate that can never pass just burns turns.
+4. **A Stop hook as the final gate.** "Don't finish while lint fails." The cap trips when consecutive blocks exceed 8 (`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`), so the 9th block in a row ends the turn anyway, with a warning to hook authors [01 R6]. A gate that can never pass just burns turns.
 
 **Opinion:** format in the workflow or on Stop, and lint on Stop or in pre-commit. Per-edit hooks are fine for fast formatters but add friction for slow linters.
 
@@ -69,6 +69,7 @@ The harness is built to tolerate formatters:
 - **Long lines.** Grep truncates matched lines at 500 columns [03 R35]. Keep minified bundles, lockfiles and generated blobs out of search paths. Grep already skips VCS dirs, and on native builds the bundled grep honours ignore files [03 R37].
 - **Glob returns ≤100 paths, newest first** [03 R36]. Predictable directory names (`src/<feature>/`, `tests/<feature>/`) make narrow globs possible.
 - **Notebooks** are edited through NotebookEdit, cell by cell [03 R33]. Logic that lives in `.py` modules is easier for the agent than logic buried in cells (inferred).
+- **Keep text files UTF-8 (or UTF-16LE).** Edit refuses files in legacy code pages such as Windows-1252 or Shift-JIS, and Write won't silently re-encode them [03 R33].
 - **Git status in context is capped at 2,000 chars** [02 R13]. A tree full of untracked build artifacts crowds out the useful part. Gitignore them.
 
 ## 5. Clear error messages pay twice
@@ -93,9 +94,10 @@ Every Bash call is a **fresh shell**. The cwd carries over; exported variables a
 
 - List your dev servers in `.claude/launch.json`. The desktop app starts them with a **`PORT`** environment variable [00 R8] [00 §5].
   - **Honour `$PORT`.** Parallel sessions in separate worktrees then don't fight over 3000 (inferred).
-- The preview pane only accepts **loopback** URLs on ports the session owns, through the `$BROWSER` shim [00 R7]. Serve the app on localhost and print the URL so it can be opened there.
-- Per-origin approval applies to navigation [00 R8]. Keep the dev app on one origin where you can: no cross-domain auth redirects in development.
-- Add local config the app needs (e.g. `.env.local`) to **`.worktreeinclude`**, so app-made worktrees get it [08 R8.3].
+- When the `$BROWSER` bridge is active, the shim sends **loopback** URLs on ports the session owns to the pane, and everything else to your normal browser [00 R7]. The bridge is conditional and may be off [00 R4], but the agent can also open URLs in the pane directly, external sites included unless your organisation blocks browser tools [00 R8a]. Serve the app on localhost and print the URL.
+- Per-origin approval applies to navigation, and private-network hosts need separate *read* and *trust* approvals [00 R8, R8c]. Keep the dev app on one origin where you can: no cross-domain auth redirects in development.
+- Pane storage is ephemeral by default, so a dev login is lost when the session ends unless you switch the pane to shared storage [00 R8b]. A seeded dev user or an auth bypass for localhost saves a lot of re-typing (inferred).
+- Add local config the app needs (e.g. `.env.local`) to **`.worktreeinclude`**, so app-made worktrees get it [08 R8.3]. Untracked `.claude/` contents and `CLAUDE.local.md` are copied too. The file is capped at 256 patterns, so prefer a few broad patterns over many narrow ones [08 R8.3].
 
 ## 8. Keep secrets out of reach
 
@@ -123,6 +125,7 @@ The desktop poller reads checks, reviews and comments for your PR, then wakes th
 - **Group checks into workflows sensibly.** A failure is held up to 5 minutes while sibling checks in the same workflow are pending [08 R10.4]. One giant workflow delays feedback; dozens of tiny ones fragment it (inferred).
 - **Readable failure logs.** The agent fixes what it can read. Put the failing test name and assertion near the end of the job output, and avoid 50 MB logs (inferred).
 - **Who can steer it.** Comments are forwarded only from bots and owner/member/collaborator accounts, never the session's own login [08 R10.3]. Quoted comment text is data, not authorisation [08 R10.6]. Make linters and bots post actionable comments.
+- **GitHub only, merge queues understood.** Auto-fix covers GitHub, and the poller knows about merge queues [08 R12.7]. Auto-merge can be switched on from chat for github.com PRs, always behind a card [08 R12.3].
 - **Merge-friendly history.** The agent merges the base in and never rebases or force-pushes [08 §3.1]. For conflicts, the app attempts a host-side merge first [08 R10.5]. If your policy requires linear history, squash at merge time rather than expecting the agent to rebase.
 
 ## 10. Commit hygiene for agent branches
@@ -136,11 +139,11 @@ The desktop poller reads checks, reviews and comments for your PR, then wakes th
 
 ## Gotchas
 
-- **AGENTS.md is used only where a directory has no CLAUDE.md** in the default mode. Both can be loaded via a setting [02 R21a].
+- **AGENTS.md is used only where a directory has no CLAUDE.md** in the default mode. Set `instructionFiles` to `claude-md-and-agents-md` to load both [02 R21a].
 - **A huge CLAUDE.md is never truncated** [02 R18]. You pay for all of it on every request.
 - **A test suite longer than 10 minutes cannot run in the foreground** [03 R40]. Document the background path.
 - **Hooks run unsandboxed** [04 R39]. Review hook scripts like production code.
-- **A Stop-hook gate that can't pass** ends the turn after 8 blocks [01 R6].
+- **A Stop-hook gate that can't pass** ends the turn on the 9th consecutive block [01 R6].
 - **Formatting hooks cause stale-edit warnings** [03 R19]. They are harmless but noisy.
 - **Duplicate CI check names** collide in the dedup key [08 §4.5].
 - **Shell-generated changes aren't rewindable** [05 R47]. Commit before codegen.

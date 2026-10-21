@@ -1,8 +1,11 @@
 """Window resolution and threshold levels (WP4).
 
-Implements spec 05 §2.2, R5 (window precedence: ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``
-clamped to [100k, 1M] > per-model setting > server > experiment > model
-default > advertised), R6 + §4.1 (levels from the effective window:
+Implements spec 05 §2.2, R5 + §4.10 (window precedence: ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``
+clamped to [100k, 1M] > ``modelSettings.<canonical model>.autoCompactWindow`` >
+top-level ``autoCompactWindow`` (each ``"auto"`` or a token count in [100k, 1M]) >
+server > experiment > model default > advertised; a conservative window for models
+the client cannot vouch for unless ``CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT``),
+R5a (a subagent definition's ``autoCompactWindow`` is a ceiling unless the env var won), R6 + §4.1 (levels from the effective window:
 reserve = min(max_output, 20k); threshold = effective - 13k (optionally
 ``CLAUDE_AUTOCOMPACT_PCT_OVERRIDE``); warn = threshold - 20k; blocked =
 context_window - reserve - 3k (or ``CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE``);
@@ -21,11 +24,17 @@ Design choices (spec silent):
   ``experiments.autoCompactWindow`` (a host can inject them there).
 * "model default": windows above 200k are clamped to 200k unless the model id
   carries the ``[1m]`` opt-in suffix (05 R5 item 5 says such models are clamped).
+* A model is "unknown" when the caller passes ``model_window <= 0``. The spec does not
+  quantify the conservative window; ``UNKNOWN_MODEL_WINDOW`` (128k) is our choice.
+* ``canonical_model`` folds the spellings 05 R5 lists (dated ids, ``[1m]``, Bedrock
+  ``<region>.anthropic.<id>-v1:0`` and Vertex ``<id>@<date>``) with simple rules.
+* The legacy mapping form ``autoCompactWindow: {<model>: n, "default": n}`` is still read.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Literal, Mapping
 
@@ -39,13 +48,14 @@ PRECOMPUTE_FRAC = 0.20
 WINDOW_ENV_MIN = 100_000
 WINDOW_ENV_MAX = 1_000_000
 DEFAULT_WINDOW = 200_000
+UNKNOWN_MODEL_WINDOW = 128_000  # design choice: 05 R5 says "conservative", without a number
 
 
 @dataclass
 class WindowInfo:
     window: int
     configured: bool
-    source: Literal["env", "settings", "server", "experiment", "model-default", "auto", "unknown-model"]
+    source: Literal["env", "settings", "server", "experiment", "model-default", "auto", "unknown-model", "agent-ceiling"]
 
 
 @dataclass
@@ -67,28 +77,79 @@ def _positive_int(v: object) -> int | None:
     return None
 
 
-def resolve_window(env: Mapping[str, str], settings: Settings, *, model_id: str, model_window: int) -> WindowInfo:
-    """Resolve the usable context window with the 05 R5 precedence."""
-    # (1) env var, clamped
+_DATE_SUFFIX = re.compile(r"-\d{8}$")
+_BEDROCK = re.compile(r"^(?:[a-z]{2,4}\.)?anthropic\.")
+_BEDROCK_VERSION = re.compile(r"-v\d+(?::\d+)?$")
+
+
+def canonical_model(model_id: str) -> str:
+    """Fold a model's spellings to one key (05 R5): lower case, no ``[1m]`` suffix,
+    no Bedrock ``<region>.anthropic.`` prefix / ``-v1:0`` suffix, no Vertex ``@date``,
+    no ``-YYYYMMDD`` date."""
+    m = model_id.strip().lower().replace("[1m]", "")
+    m = _BEDROCK.sub("", m)
+    m = _BEDROCK_VERSION.sub("", m)
+    m = m.split("@", 1)[0]
+    return _DATE_SUFFIX.sub("", m)
+
+
+def _window_setting(v: object) -> int | None:
+    """``"auto"`` (or missing) -> ``None``; a token count is clamped to [100k, 1M]."""
+    w = _positive_int(v)
+    return None if w is None else max(WINDOW_ENV_MIN, min(WINDOW_ENV_MAX, w))
+
+
+def _settings_window(settings: Settings, model_id: str) -> int | None:
+    """05 R5 (2): ``modelSettings.<model>.autoCompactWindow`` for the current model
+    (any spelling), else the top-level ``autoCompactWindow``."""
+    per_model = settings.get("modelSettings")
+    if isinstance(per_model, Mapping):
+        want = canonical_model(model_id)
+        for key, entry in per_model.items():
+            if isinstance(entry, Mapping) and canonical_model(str(key)) == want:
+                if (w := _window_setting(entry.get("autoCompactWindow"))) is not None:
+                    return w
+    s = settings.get("autoCompactWindow")
+    if isinstance(s, Mapping):  # legacy mapping form
+        return _positive_int(s.get(model_id)) or _positive_int(s.get("default"))
+    return _window_setting(s)
+
+
+def resolve_window(
+    env: Mapping[str, str], settings: Settings, *, model_id: str, model_window: int, agent_ceiling: int | None = None
+) -> WindowInfo:
+    """Resolve the usable context window with the 05 R5 precedence (05 §4.10).
+    ``agent_ceiling`` is a subagent definition's ``autoCompactWindow`` (R5a)."""
+    # (1) env var, clamped - wins even over an agent ceiling
     if env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "").strip():
         w = env_int(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW", DEFAULT_WINDOW, lo=WINDOW_ENV_MIN, hi=WINDOW_ENV_MAX)
         return WindowInfo(w, True, "env")
-    # (2) user setting: per model, falling back to a "default" entry (or a bare int)
-    s = settings.get("autoCompactWindow")
-    if isinstance(s, Mapping):
-        w = _positive_int(s.get(model_id)) or _positive_int(s.get("default"))
-        if w:
-            return WindowInfo(w, True, "settings")
-    elif _positive_int(s):
-        return WindowInfo(int(s), True, "settings")  # type: ignore[arg-type]
+    info = _resolve_unclamped(env, settings, model_id=model_id, model_window=model_window)
+    ceiling = _positive_int(agent_ceiling)
+    if ceiling is not None and ceiling < info.window:
+        return WindowInfo(ceiling, True, "agent-ceiling")
+    return info
+
+
+def _resolve_unclamped(env: Mapping[str, str], settings: Settings, *, model_id: str, model_window: int) -> WindowInfo:
+    unknown = model_window <= 0 and not env_truthy(env, "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT")
+
+    def bounded(info: WindowInfo) -> WindowInfo:
+        if unknown and info.window > UNKNOWN_MODEL_WINDOW:
+            return WindowInfo(UNKNOWN_MODEL_WINDOW, info.configured, "unknown-model")
+        return info
+
+    # (2) user setting
+    if (w := _settings_window(settings, model_id)) is not None:
+        return bounded(WindowInfo(w, True, "settings"))
     # (3) server-delivered, (4) experiment
     for key, source in (("serverConfig.autoCompactWindow", "server"), ("experiments.autoCompactWindow", "experiment")):
         w = _positive_int(settings.get(key))
         if w:
-            return WindowInfo(w, False, source)  # type: ignore[arg-type]
+            return bounded(WindowInfo(w, False, source))  # type: ignore[arg-type]
     # (5) model default / (6) advertised
     if model_window <= 0:
-        return WindowInfo(DEFAULT_WINDOW, False, "unknown-model")
+        return WindowInfo(UNKNOWN_MODEL_WINDOW if unknown else DEFAULT_WINDOW, False, "unknown-model")
     if model_window > DEFAULT_WINDOW and "[1m]" not in model_id:
         return WindowInfo(DEFAULT_WINDOW, False, "model-default")
     return WindowInfo(model_window, False, "auto")

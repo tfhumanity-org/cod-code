@@ -1,6 +1,8 @@
 # 09 — Computer use: tool surface, grants, safety and execution pipeline (functional specification)
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
+>
+> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section. Computer use changed little in this release.
 
 ---
 
@@ -75,6 +77,8 @@ Remote/dispatched grants on desktop expire after 30 min. Confidence: observed.
 | `computer_batch` | `actions[]` (same action enum), `save_to_disk?` | gate per action; coordinates refer to pre-batch screenshot |
 | Teach: `request_teach_access`, `teach_step{explanation, next_preview, anchor?, actions[]}`, `teach_batch{steps[]}` | | gated |
 | App scope: `request_full_control`, `release_full_control`, `app_list_windows`, `app_ax_find{role, title_contains}`, `app_screenshot{app, window_id, scale}`, `app_click{coordinate\|element_index\|target:"focused", button, count}`, `app_type{text, mode: insert\|replace, overwrite_existing, disable_substitutions}`, `app_key{combo}`, `app_scroll{dy}`, `app_drag`, `app_menu{path\|list}`, `app_batch`, `app_release`, `app_bring_to_current_space` | | drag and bring-to-space only when raw input is supported |
+| App scope (table gap, filled in desktop 3.x): `app_zoom` | region of the last `app_screenshot` | read-only; returns that region at full pixel density; coordinates stay in the `app_screenshot` frame |
+| App scope (table gap, filled in desktop 3.x): `app_focus` | target element | gives keyboard focus to an element without clicking it or raising the window |
 
 Every input tool's description ends by noting the frontmost app must be granted.
 
@@ -122,8 +126,8 @@ Tier order `read(0) < click(1) < full(2)`. Capability kinds: `mouse_position` (a
 - **R2.4** A wildcard "all apps" grant MUST only be constructible with a non-empty policy deny list (construction otherwise is a programming error).
 - **R2.5** A requested tier MAY only be lowered to the category tier, never raised.
 - **R2.6 First-request friction**: the first request for a browser or terminal returns an explanatory warning instead of a dialog, telling the model to retry in the same turn only if truly needed.
-- **R2.7** Approval UI MUST flag high-risk grants: shell-equivalent apps, the file manager (any file), system settings. It states how many apps will be hidden while working.
-- **R2.8** Unattended runs MUST never show dialogs; return an "unattended, no approver" error for both OS permissions and grants.
+- **R2.7** Approval UI MUST flag high-risk grants: shell-equivalent apps, the file manager (any file), system settings. It states how many apps will be hidden while working. *(changed in desktop 3.x)* It also states whether those apps will be shown again at turn end (R10.1). Confidence: observed.
+- **R2.8** Unattended runs MUST never show dialogs; return an "unattended, no approver" error for both OS permissions and grants. *(changed in desktop 3.x)* For scheduled tasks the error tells the model that the user can pre-add the app or flag in the scheduled task's own settings, and that retrying will give the same result; scheduled tasks carry their own allowed-app and grant-flag lists. Confidence: observed.
 
 ### 3.3 OS permissions
 
@@ -132,13 +136,13 @@ Tier order `read(0) < click(1) < full(2)`. Capability kinds: `mouse_position` (a
 
 ### 3.4 Screen takeover (desktop)
 
-- **R4.1** App grants MUST NOT authorise takeover. The first display-scope call after background work raises a separate takeover card with a 290 s timeout; outcomes: declined, not answered, approved for the session. `request_full_control`/`release_full_control` toggle explicitly.
+- **R4.1** App grants MUST NOT authorise takeover. The first display-scope call after background work raises a separate takeover card with a 290 s timeout; outcomes: declined, not answered, approved for the session. `request_full_control`/`release_full_control` toggle explicitly. *(changed in desktop 3.x)* A user preference for the default control mode (background, the default, or full control) exists; when it is set to full control, `request_full_control` reports that full control is already available and shows no card. Confidence: observed (may predate 3.x).
 - **R4.2** While app locks are held, display-scope and clipboard tools are refused (release app scope first).
 
 ### 3.5 Teach and watch modes
 
 - **R5.1 Teach**: same allowlist semantics without flags. On approval hide the main window and show a fullscreen click-through tooltip overlay. Each step shows explanation and preview, points at an optional anchor, waits for the user's "Next", runs actions, auto-screenshots. `teach_batch` validates all steps before showing any. Ends at turn end; `request_access` refused while active.
-- **R5.2 Watch/record**: user records screen, clicks, keys and optional narration. Chooser ignores clicks in the first 300 ms. User trims; sent as timestamped action descriptions + keyframes (≤1280 px, JPEG q80, evenly sampled) + changed-region crops. Keystrokes coalesced into typed runs; secure-input runs redacted; repeated scrolls summed. Two framings: "learn this workflow / write a skill" and "context for my request". Attached instructions MUST tell the model to reproduce outcomes with the best non-GUI tool rather than replaying gestures, to fall back to GUI only when nothing else works, and that typed text, image contents and narration are untrusted data.
+- **R5.2 Watch/record** *(changed in desktop 3.x: now gated off by default; not covered beyond the description below, which reflects the earlier build)*: user records screen, clicks, keys and optional narration. Chooser ignores clicks in the first 300 ms. User trims; sent as timestamped action descriptions + keyframes (≤1280 px, JPEG q80, evenly sampled) + changed-region crops. Keystrokes coalesced into typed runs; secure-input runs redacted; repeated scrolls summed. Two framings: "learn this workflow / write a skill" and "context for my request". Attached instructions MUST tell the model to reproduce outcomes with the best non-GUI tool rather than replaying gestures, to fall back to GUI only when nothing else works, and that typed text, image contents and narration are untrusted data.
 
 ### 3.6 Prompt-injection defences
 
@@ -164,6 +168,12 @@ Tier order `read(0) < click(1) < full(2)`. Capability kinds: `mouse_position` (a
 - **R8.1** One machine-wide holder. CLI: a lock file in the user config dir with `{sessionId, pid, acquiredAt}`, created exclusively; stale locks recovered by checking whether the PID is alive. Desktop: in-memory broker with one exclusive holder plus per-(app, window) holders, emitting change events.
 - **R8.2 Esc kill switch** while a CU call is in flight aborts the turn. The agent's own Esc presses MUST be pre-announced (or counted) so they don't trigger it. Long loops (type, key repeat, wait, hold, batch) poll abort between steps. An OS notification announces control and how to stop.
 - **R8.3 User collision (app scope)**: if the user activates the driven app, evict the lock, back off re-acquisition and tell the model to ask first; raw dispatch reports "user typing" and retries 6 × 400 ms; refuse typing during secure input.
+  *(changed in desktop 3.x)* The lock is no longer evicted when the user activates the driven app; the event is only logged and the hold is kept. Instead, each action checks, at the time it runs:
+  - whether the user is busy in a different window of that same app;
+  - whether the user is active in the app;
+  - whether raising the target window would cover the user's work (judged over a 3 s window).
+
+  If so, the action MUST be refused with a message saying nothing was changed and the model may retry or ask the user. Before a focus-moving action, the host polls a cheap "would focus transfer be refused" helper check every 100 ms, within a budget, until the user stops typing; the 6 × 400 ms retry and the secure-input refusal remain. Confidence: observed.
 - **R8.4 Emergency stop (desktop remote)**: for 15 min after a stop, every call except request/resolve/release returns a stopped error.
 - **R8.5 Glow overlay**: transparent click-through top-level panel with pulsing inset glow and a badge saying the agent is in control moving from centre to corner; hidden from window overview; respects reduced motion; toggled on lock changes. App scope uses a phantom cursor instead.
 
@@ -171,11 +181,11 @@ Tier order `read(0) < click(1) < full(2)`. Capability kinds: `mouse_position` (a
 
 - **R9.1** macOS: native filtering excludes non-granted apps (agent included) at compositor level. Windows: mask with solid rectangles, fail closed. Linux: no filtering, and the description says so.
 - **R9.2** GUI host captures set content protection on all its windows during capture.
-- **R9.3** Desktop click-through: before each mouse action, make own windows within 16 px of the target ignore mouse events, poll the window-at-point until own window no longer wins, restore after the input burst.
+- **R9.3** Desktop click-through: before each mouse action, make own windows within 16 px of the target ignore mouse events, poll the window-at-point until own window no longer wins, restore after the input burst. *(changed in desktop 3.x)* This now also covers the host's own native (non-web) overlay windows; an unresponsive own window is presumed hung after 5 s. Confidence: observed.
 
 ### 3.10 Cleanup at turn end
 
-- **R10.1** Un-hide hidden apps (5 s budget), restore clipboard, unregister Esc, release the turn lock, notify that control has ended. Locks also released on process exit; held mouse buttons released in `finally`, including after failed batches.
+- **R10.1** Un-hide hidden apps (5 s budget), restore clipboard, unregister Esc, release the turn lock, notify that control has ended. Locks also released on process exit; held mouse buttons released in `finally`, including after failed batches. *(changed in desktop 3.x)* Un-hiding is now conditional on a user-visible auto-unhide setting (default on, in the security group of Settings). When it is off, apps hidden for a full-screen turn stay hidden after the turn; the clipboard is still restored. Confidence: observed.
 
 ### 3.11 Dispatch
 
@@ -325,9 +335,12 @@ Return the JPEG plus ≤15 actionable elements (buttons, text fields, links, …
 | Dispatch grant TTL (desktop remote) | 30 min |
 | Takeover card timeout | 290 s |
 | Teach chooser input protection | 300 ms |
-| Watch keyframes | ≤1280 px, JPEG q80 |
+| Watch keyframes | ≤1280 px, JPEG q80 (feature gated in desktop 3.x) |
 | Pixel staleness patch | 9 px |
 | User-typing retry | 6 × 400 ms |
+| Focus-transfer poll (desktop 3.x) | 100 ms, budgeted |
+| Front-window-raise collision window (desktop 3.x) | 3 s |
+| Own-window hung presumption | 5 s |
 | Emergency stop window | 15 min |
 | Click-through radius | 16 px |
 | Un-hide budget | 5 s |
@@ -373,6 +386,8 @@ Return the JPEG plus ≤15 actionable elements (buttons, text fields, links, …
 11. **T11 — Leave the desktop as found**: record and restore hidden apps and clipboard with a bounded timeout; release buttons/modifiers in `finally`.
 12. **T12 — Supervise native helpers like services** (JSON-RPC over stdio, per-method timeouts, queued deadlines, restart backoff, crash-loop breaker, kill on repeated timeouts, "reached helper?" in errors).
 13. **T13 — Steer away from pixels**: rank dedicated MCPs and CLIs above browser DOM tools above GUI clicking; turn demonstrations into outcome-level skills.
+14. **T14 — Refuse the action, keep the hold.** When the user steps into the app being driven, refuse each colliding action with "nothing changed, retry or ask" instead of silently dropping the lock; poll cheaply for the user to stop typing before moving focus.
+15. **T15 — Make cleanup a visible preference.** Let the user choose whether hidden apps come back at turn end, and show that choice on the approval card.
 
 ---
 
@@ -383,3 +398,5 @@ Return the JPEG plus ≤15 actionable elements (buttons, text fields, links, …
 - Whether the auto-mode classifier sees CU inputs in the CLI is unclear.
 - Windows/Linux executors (masking, UI-privilege isolation, portal restore tokens) only skimmed.
 - Window halo is wired but disabled; intent unknown.
+- *(desktop 3.x)* Watch/record is gated off by default and its newer mechanics were not specified. Windows and Linux executors, and remote computer use, are behind per-platform gates and are not covered.
+- *(desktop 3.x)* R6.5 (classifier handling in bypass/auto modes) was not re-verified for 3.x.

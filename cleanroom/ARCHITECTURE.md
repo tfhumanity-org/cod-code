@@ -80,12 +80,14 @@ Layering (lower layers never import higher ones at module import time):
 6. **Recovery (01 R2.7).** If the final row is an API error or a cut, the ladder
    returns `Continue(reason, extra)` (state replaced, guards kept) or `Terminal`.
 7. **Stop hooks (01 R2.8)** when no tool was used; a blocking hook continues with
-   `STOP_HOOK_BLOCKING` up to the cap (8).
+   `STOP_HOOK_BLOCKING` until the consecutive blocks *exceed* the cap (8, so the 9th
+   block ends the turn; `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`).
 8. **Drain (01 R2.9).** `executor.drain_all()`; `tools.output.enforce_batch_budget`
    over the whole batch *before* the rows are recorded (transcript and model see the
    same blocks); released context layers applied; `PostToolBatch` hooks; a tool's
-   `end_turn` or the permission layer's `end_turn_request` ends the turn; mid-turn input
-   folded.
+   `end_turn` or the permission layer's `end_turn_request` ends the turn (an MCP
+   result's `_meta` end-turn "through Stop hooks" runs the Stop hooks first, which may
+   veto it - 01 R7a); mid-turn input folded.
 9. **Max turns, next turn (01 R2.10-11).** `state.next(NEXT_TURN, append=...)` resets
    guards. The generator finally yields `TurnEndEvent(reason)` and returns the reason.
 
@@ -181,6 +183,11 @@ Packages that may not import each other at module level share state through
 | `subagent_launcher` | `agents.agent_tool` | Agent / SendMessage / TaskStop / Skill (fork) | 06 §2.2 |
 | `active_layers`, `layer_model`, `turn_effort` | `loop.context_layers` | `Engine.submit` (expiry), `loop.query`, `api.request` | 03 R12, 07 R8 |
 | `loop_items` | `loop.query` (turn end) | `session.Engine` keeps history after compaction rewrites | - |
+| `skill_hook_budget` | `session` (`extensions.skills.SkillHookBudget`) | `context.attachments` skill-listing producer (notice to warn the user) | 04 R39b, 07 R15a |
+| `mcp_schema_quarantine` | `api.retry` (400 on an MCP tool schema) | `api.request.tool_schemas` (bare schema for the rest of the conversation) | 01 R25a |
+| `hook_rewrite_dropped_keys` | `permissions.pipeline.validate_hook_rewrite` | diagnostics | 04 R35a |
+| `forks_disabled`, `forks_off_noninteractive` | host | `agents.launcher.forks_enabled` (forks default on) | 06 R26 |
+| `agent_definition` | `agents.launcher` (child) | `compaction.controller` (subagent `autoCompactWindow` ceiling) | 05 R5a |
 
 Other conventions fixed during integration:
 

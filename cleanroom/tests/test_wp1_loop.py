@@ -102,9 +102,9 @@ def test_stop_hook_cap_ends_turn_with_warning(ctx, scripted):
     params = QueryParams(stop_hook_block_cap=8)
     events, reason = drive([Message.user("go")], ctx, params, make_deps(hooks=hooks))
     assert reason == TerminalReason.COMPLETED
-    assert len(scripted.requests) == 8
+    assert len(scripted.requests) == 9  # 01 R6 (2.1.304): the cap trips on the 9th consecutive block
     warn = [e for e in events if isinstance(e, SystemNoticeEvent) and e.subtype == "stop_hook_cap"]
-    assert warn and "stop_hook_active" in warn[0].text
+    assert warn and "stop_hook_active" in warn[0].text and "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP" in warn[0].text
 
 
 def test_abort_during_stream(ctx, scripted):
@@ -213,3 +213,62 @@ def test_transcript_receives_every_row(ctx, scripted):
     assert roles == ["assistant", "user", "assistant"]  # tool_use precedes its result
     assert isinstance(ctx.transcript.rows[1].content[0], ToolResultBlock)
     assert len(messages(events)) == 3
+
+
+# ---------------------------------------------------------------- 2.1.304: Stop hooks (01 R6, R7a)
+
+
+def test_stop_hook_prevent_after_abort_ends_as_aborted_tools(ctx, scripted):
+    scripted.add(say("done"))
+
+    def stop(payload):
+        ctx.abort.abort("user pressed stop")
+        return AggregatedHookResult(prevent_continuation=True, stop_reason="halt")
+
+    _, reason = drive([Message.user("go")], ctx, deps=make_deps(hooks=FakeHooks({HookEvent.STOP: stop})))
+    assert reason == TerminalReason.ABORTED_TOOLS
+
+
+def test_stop_hook_prevent_without_abort_is_stop_hook_prevented(ctx, scripted):
+    scripted.add(say("done"))
+    hooks = FakeHooks({HookEvent.STOP: lambda p: AggregatedHookResult(prevent_continuation=True)})
+    _, reason = drive([Message.user("go")], ctx, deps=make_deps(hooks=hooks))
+    assert reason == TerminalReason.STOP_HOOK_PREVENTED
+
+
+def test_tool_end_turn_via_stop_hooks_ends_when_hooks_agree(ctx, scripted):
+    scripted.add(turn(call("mcp__srv__finish", {}, id="a")), say("never reached"))
+    hooks = FakeHooks()
+    deps = make_deps(lambda: FakeExecutor({"mcp__srv__finish": lambda i: "ok"}, end_turn="completed_via_stop_hooks"), hooks=hooks)
+    _, reason = drive([Message.user("go")], ctx, deps=deps)
+    assert reason == TerminalReason.COMPLETED and len(scripted.requests) == 1
+    assert [e for e, _ in hooks.calls].count(HookEvent.STOP) == 1  # Stop hooks were consulted
+
+
+def test_tool_end_turn_via_stop_hooks_can_be_vetoed(ctx, scripted):
+    scripted.add(turn(call("mcp__srv__finish", {}, id="a")), say("kept going"))
+    seen = []
+
+    def stop(payload):
+        seen.append(payload["stop_hook_active"])
+        return AggregatedHookResult(blocking_errors=["not finished yet"]) if len(seen) == 1 else AggregatedHookResult()
+
+    first = {"n": 0}
+
+    def make_exec():
+        first["n"] += 1
+        return FakeExecutor({"mcp__srv__finish": lambda i: "ok"}, end_turn="completed_via_stop_hooks" if first["n"] == 1 else None)
+
+    events, reason = drive([Message.user("go")], ctx, deps=make_deps(make_exec, hooks=FakeHooks({HookEvent.STOP: stop})))
+    assert reason == TerminalReason.COMPLETED and len(scripted.requests) == 2
+    assert seen == [False, True]  # the veto counts as a block for stop_hook_active
+    assert any("not finished yet" in m.text() for m in messages(events) if m.is_meta)
+    assert "not finished yet" in str(scripted.requests[1].messages[-1])
+
+
+def test_plain_completed_end_turn_skips_stop_hooks(ctx, scripted):
+    scripted.add(turn(call("Read", {}, id="a")))
+    hooks = FakeHooks({HookEvent.STOP: lambda p: AggregatedHookResult(blocking_errors=["no"])})
+    deps = make_deps(lambda: FakeExecutor({"Read": lambda i: "x"}, end_turn="completed"), hooks=hooks)
+    _, reason = drive([Message.user("go")], ctx, deps=deps)
+    assert reason == TerminalReason.COMPLETED and HookEvent.STOP not in [e for e, _ in hooks.calls]

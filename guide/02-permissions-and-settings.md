@@ -1,6 +1,6 @@
 # 02 — Permissions and settings: fewer prompts without losing the brakes
 
-> Behaviour described here is as of CLI 2.1.295 and may change. Citations point to the functional spec: `[04 R18]` = requirement, `[04#T8]` = takeaway, `[04 §4.6]` = algorithm section, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap.
+> Behaviour described here is as of CLI 2.1.304 and may change. Citations point to the functional spec: `[04 R18]` = requirement, `[04#T8]` = takeaway, `[04 §4.6]` = algorithm section, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
 
 Every permission prompt costs you a context switch. Every over-broad allow rule is a bet that nothing will go wrong. The goal is to let the harness auto-approve the boring 95 % and keep a human on the 5 % that matters. To do that well you need to know the order the gate runs in, because **each layer can only tighten what the previous one decided** [04 §1] [04#T2].
 
@@ -13,7 +13,8 @@ tool call → PreToolUse hooks → deny/ask/allow rules + safety checks → mode
 > - Pick the mode for the task: `plan` to explore, `acceptEdits` for routine coding, `auto` for long unattended runs, `default` for anything near production. `bypassPermissions` is for throwaway sandboxes only [04 §2.1].
 > - Common read-only shell commands (`cat`, `ls`, `git log/diff/show`, `grep`, `find` without `-exec`/`-delete`, and more) are auto-allowed. Don't write rules for them [04 §4.3].
 > - In auto mode, broad rules like `Bash(python:*)`, `Bash(npm run *)` or `Bash(curl …)` are **suspended**, so the classifier sees those calls [04 R11, §4.6].
-> - Even in bypass mode, some hazards still need a human: deleting `/`, `~` or the workspace root, deleting a path held in a possibly-empty variable, and a few policy-driven breakers. Project settings can never turn bypass on [04 R1, R19] [Δ 28].
+> - Even in bypass mode, some hazards still need a human: deleting `/`, `~`, the workspace root or the top of a mounted drive, deleting a path held in a possibly-empty variable, and a few policy-driven breakers. Project settings can never turn bypass on [04 R1, R16a, R19] [Δ 28].
+> - MCP rules such as `mcp__a` match the **whole** server name, not a prefix [04 R10].
 
 ---
 
@@ -30,10 +31,11 @@ tool call → PreToolUse hooks → deny/ask/allow rules + safety checks → mode
 
 Things worth knowing:
 
-- **Plan mode restores your previous mode** when you exit it [04 R4]. With `useAutoModeDuringPlan` (default `true`), plan mode applies auto-mode semantics to the calls it does make [04 R4].
+- **Plan mode restores your previous mode** when you exit it [04 R4]. With `useAutoModeDuringPlan` (default `true`), plan mode applies auto-mode semantics to the calls it does make [04 R4]. A PreToolUse hook "allow" no longer lets a write through in plan mode [04 R4].
 - **`acceptEdits` includes `rm` and `mv`.** That's convenient, but it's why `acceptEdits` is "review the diff afterwards", not "walk away". Destructive-removal checks still apply (§5).
 - **Auto mode is fast where it can be.** Before paying for a classifier call, it auto-allows anything `acceptEdits` would allow and any read-only call [04 §4.4]. The classifier only sees what's left [04#T4].
 - **Auto mode falls back to you.** After **3 consecutive or 20 total** classifier denials, you get prompted (headless runs end the turn). After 10 calls in a row with no verdict, the turn ends with "auto mode unavailable" [04 R22, R23]. Repeated denials mean the task needs your input, not a looser rule.
+- **You can pick the classifier model.** `CLAUDE_CODE_AUTO_MODE_MODEL` sets the model for the client-side classifier, checked against your organisation's model policy. A server-configured model still wins (with a logged warning), and the variable has no effect on a server-side classifier [04 R27].
 - **Auto mode makes Claude try a safer route first.** When blocked, Claude is told to look for an alternative that no rule blocks (feature branch, synthetic data, narrower scope). Otherwise it must collect every blocked request and raise them together before ending the turn [04 R29]. Expect a batched list of asks, not a dead stop.
 
 ## 2. Rule syntax
@@ -48,7 +50,7 @@ Rules are `Tool` or `Tool(content)`. `Tool()` and `Tool(*)` mean the whole tool.
 | `Edit(src/**)` | gitignore-style glob [04 R9] |
 | `Read(~/.ssh/**)` | gitignore-style glob |
 | `WebFetch(domain:docs.python.org)` | A host. WebFetch rules **must** use `domain:` [04 R9] |
-| `mcp__github` / `mcp__github__*` / `mcp__github__create_issue` | Whole server / all its tools / one tool [04 §2.3] |
+| `mcp__github` / `mcp__github__*` / `mcp__github__create_issue` | Whole server / all its tools / one tool. The server part is the server's **whole** normalized name [04 §2.3] [04 R10] |
 
 Matching details:
 
@@ -57,6 +59,7 @@ Matching details:
 - **Write and Glob rules do nothing for file checks.** File checks consult only Edit and Read rules, and the validator warns about this [04 R8]. Use `Edit(...)` to cover writes.
 - **Don't put a wildcard before a subcommand.** `Bash(git * status)` also matches injected options, and for git some options can execute code. The validator warns [04 R8].
 - **MCP allow rules** may use a wildcard only after a literal `mcp__<server>__` prefix. Deny and ask rules may use wildcards anywhere [04 R10].
+- **MCP rules match whole server names, not prefixes** (since 2.1.299). `mcp__a` covers only the server normalized to `a`, never `a__b` or `a_`. For a server whose normalized name contains `__`, write `mcp__<whole name>` or `mcp__<whole name>__*`. Deny and ask rules for such servers now actually take effect. If you relied on a prefix-style allow, expect new prompts [04 §2.3] [04 R10] [04#T14].
 - **WebSearch rules can't contain wildcards** [04 R9].
 
 ## 3. Precedence and sources
@@ -73,6 +76,8 @@ Rules are pooled from user, project, local, flag, policy, CLI-argument, session 
 (The spec names these sources but not their file paths. Check the official docs for locations.)
 
 **Why project settings can't grant bypass:** a `defaultMode` of `bypassPermissions` set in project or local settings is **ignored**. Those files are controlled by the repository, and a cloned repo must not be able to disarm you. Only policy, user or flag sources can grant bypass [04 R1] [04#T8]. Switching to bypass at runtime also fails unless the session was launched with `--dangerously-skip-permissions`. Cloud sessions reject it outright [04 R3]. Admins can disable bypass or auto entirely with `permissions.disableBypassPermissionsMode: "disable"` and `permissions.disableAutoMode: "disable"` [04 R2].
+
+**Broken settings files.** A user or project settings file with errors is skipped as a whole. Managed policy is treated differently: if a managed document has a PreToolUse or PermissionRequest hook entry that fails to load, the rest of that document stays in force, its hooks don't run, and a stderr banner warns that guard hooks aren't loaded [04 R39a] [04#T15]. Since 2.1.299, `claude -p` prints settings validation failures to stderr, so check stderr in CI [04 R39a].
 
 ### A starting point (project settings)
 
@@ -156,10 +161,13 @@ Bypass turns an ask into an allow, but these still hold [04 §2.1, §4.1, R19]:
   - `rm`/`rmdir` on system, home or workspace roots;
   - deleting a target that may expand to empty, such as an unset variable [04 R16];
   - since 2.1.236, any delete whose path is only known at run time: a variable set earlier in the same command, or command output [Δ 28];
+  - since 2.1.304, **removing a mounted volume or a top-level entry of a mounted drive**: `/Volumes/…`, `/System/Volumes/…`, `/mnt/<x>`, `/mnt/<drive>/<x>`, `/media/…`, `/run/media/…`. `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT` turns off just this case [04 R16a];
+  - on Windows Git Bash, recursive removal of `/c/Users/<name>`-style home paths [04 R16];
   - restricted-session, read-confinement and peer-isolation checks [04 §2.4].
 - **Tools that opt out of bypass**, and tools that require user interaction [04 §4.1].
 - **Some checks only a person may approve**, never the classifier or a hook. Writes to Claude's own settings file are one example [04 §2.4, R19].
-- **Inline `sh -c '…'` scripts are analysed recursively.** If the analysis budget runs out, it fails closed [Δ 29].
+- **Inline `sh -c '…'` scripts are analysed recursively.** If the analysis budget runs out, it fails closed [Δ 29]. Since 2.1.299 an inline script asks about `rm` only if it visibly runs `rm`. A removal assembled at run time inside a script the analyser can't read prompts only with `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT=1` [04 R16b]. Turn that on if you run bypass mode near data you care about (inferred).
+- **A permission check that crashes now denies.** If a tool's own check throws, or needs a working directory the session doesn't have, the call is refused and retrying is refused the same way [04 R5a].
 
 Approval prompts for dangerous actions **expire**. An unanswered prompt becomes a denial after a few minutes, "decline" is pre-selected, and there is no single-key approve [Δ 31]. If you walk away, the safe thing happens.
 
@@ -167,13 +175,16 @@ Approval prompts for dangerous actions **expire**. An unanswered prompt becomes 
 
 ## 7. Sandbox basics
 
-Shell commands can run in a per-command OS sandbox: Seatbelt on macOS, bubblewrap on Linux [04 §4.8]. Network traffic goes through a local proxy that enforces domain lists [04 R43]. Settings live under `sandbox.*` (the exact nesting of some keys is inferred [04 §5]):
+Shell commands can run in a per-command OS sandbox: Seatbelt on macOS, bubblewrap on Linux [04 §4.8]. Network traffic goes through a local proxy that enforces domain lists [04 R43]. `sandbox.enabled` in settings is the single on/off switch, and strict mode now covers every shell tool, PowerShell included [04 R45a]. Settings live under `sandbox.*` (the exact nesting of some keys is inferred [04 §5]):
 
 - **`autoAllowBashIfSandboxed`** (default true): sandboxed shell calls skip whole-tool ask rules and prompts [04 R45]. This is the biggest single prompt reducer, and the sandbox is the reason it's safe.
 - **`excludedCommands`** run unsandboxed but still go through permissions. They are a convenience, not a security boundary [04 R45].
 - **`dangerouslyDisableSandbox`** on a call is honoured only if `allowUnsandboxedCommands` is true, and it **always** asks [04 R45].
 - **`failIfUnavailable`** makes a missing sandbox a startup error. Use it in CI so you never run unconfined by accident [04 R45].
 - **`network.allowedDomains`, `network.deniedDomains`, `network.strictAllowlist`:** deny is checked first, then allow. Under strict mode anything unlisted is blocked. Otherwise you're asked [04 §4.9].
+  - The proxy now refuses tunnels whose TLS SNI, request target or `Host` header disagree with the CONNECT target, and requests with more than one `Host` header [04 R43a].
+  - `network.ambiguousRequestTarget: "refuse"` blocks requests whose path reads differently before and after normalisation (dot segments, doubled slashes, backslashes) [04 R43b]. Other values weren't enumerated.
+- **macOS:** a denied path is now also denied when reached through a symlink's real location [04 R41b]. **Linux:** `AF_VSOCK` sockets are blocked unless `allowAllUnixSockets` is set, and you're warned when nested user namespaces can't be disabled [04 R41a].
 - **Credential masking:** the sandbox sees sentinel values, and the proxy swaps in real secrets only for configured hosts [04 R44].
 - **Always write-protected, even inside writable roots:** `.bashrc`, `.zshrc`, `.profile`, `.gitconfig`, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands`, `.claude/agents`, `.git/hooks`, and `.git/config` unless `allowGitConfig` is set [04 R42].
 
@@ -207,3 +218,6 @@ Claude is told that a denied action did not happen, must not be reported as done
 - **Hooks are not sandboxed** [04 R39].
 - **Three classifier denials in a row hand control back to you** [04 R23]. If that keeps happening, use `autoMode.environment` to say what's normal for your project.
 - **Walking away from a dangerous-action prompt is safe.** It times out to deny [Δ 31].
+- **A prefix-style MCP allow stopped working after 2.1.299?** Rules now match the whole server name [04 R10]. Spell it out in full.
+- **A broken guard hook in managed settings is skipped, not enforced** [04 R39a]. Watch for the stderr banner.
+- **Deleting anything at the top of a mounted drive asks, even in bypass** [04 R16a].

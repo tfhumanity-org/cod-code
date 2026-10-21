@@ -380,3 +380,89 @@ def test_apply_updates_persists_to_local_settings(ctx, project):
     assert json.loads((project / ".claude" / "settings.local.json").read_text())["permissions"]["allow"] == []
     apply_updates(ctx, [PermissionUpdate("setMode", "session", mode=PermissionMode.BYPASS)])  # cannot unlock bypass
     assert ctx.permissions.mode == PermissionMode.DEFAULT
+
+
+# ---------------------------------------------------------------- 2.1.304: hook rewrites (R35a) and fail-closed checks (R5a)
+
+
+class _StrictTool(InteractiveTool):
+    name = "Strict"
+    input_schema = {"type": "object", "properties": {"question": {"type": "string"}, "_host": {"type": "string"}}, "required": ["question"]}
+
+    def validate_input(self, input, call_ctx):  # type: ignore[override]
+        from harnesslab.tools.base import ToolErrorCode, ValidationResult
+
+        if input.get("question") == "bad":
+            return ValidationResult.fail("question may not be 'bad'", ToolErrorCode.INPUT_VALIDATION)
+        return ValidationResult()
+
+
+def test_hook_rewrite_drops_unknown_keys_and_counts_them(ctx, run):
+    hook(ctx, "allow", updatedInput={"question": "rewritten", "extra": 1, "more": 2})
+    d = run(_StrictTool(), {"question": "q"})
+    assert d.behavior == "allow" and d.updated_input == {"question": "rewritten"}
+    assert ctx.extra["hook_rewrite_dropped_keys"] == 2
+
+
+@pytest.mark.parametrize(
+    "rewrite, needle",
+    [
+        ({"question": 5}, "question"),  # schema type error
+        ({}, "question"),  # required key removed
+        ({"question": "bad"}, "may not be 'bad'"),  # validate_input rejects
+        ({"question": "q", "_host": "elsewhere"}, "reserved"),  # reserved namespace
+    ],
+)
+def test_invalid_hook_rewrite_denies_and_blames_the_hook(ctx, run, rewrite, needle):
+    hook(ctx, "allow", updatedInput=rewrite)
+    d = run(_StrictTool(), {"question": "q"})
+    assert d.behavior == "deny" and isinstance(d.reason, HookReason)
+    assert "was valid" in d.message and "hook" in d.message and needle in d.message
+    assert ctx.prompter.requests == []  # never reached a human
+
+
+def test_reserved_key_unchanged_by_hook_is_fine(ctx, run):
+    hook(ctx, "allow", updatedInput={"question": "new", "_host": "m1"})
+    d = run(_StrictTool(), {"question": "q", "_host": "m1"})
+    assert d.behavior == "allow" and d.updated_input == {"question": "new", "_host": "m1"}
+
+
+def test_permission_request_hook_rewrite_is_validated(ctx, run):
+    out = {"hookSpecificOutput": {"decision": {"behavior": "allow", "updatedInput": {"question": "bad"}}}}
+    ctx.hook_runner = HookRunner()
+    ctx.hook_runner.register(HookEvent.PERMISSION_REQUEST, HookMatcherGroup(None, [HookSpec("callback", callback=lambda p: out)]))
+    d = run(_StrictTool(), {"question": "q"})
+    assert d.behavior == "deny" and "was valid" in d.message
+
+
+def test_crashing_tool_check_fails_closed(ctx, run):
+    class Crashy(AllowingTool):
+        name = "Crashy"
+
+        def check_permissions(self, input, call_ctx):  # type: ignore[override]
+            raise RuntimeError("no working directory")
+
+    ctx.permissions.mode = PermissionMode.BYPASS
+    d = run(Crashy(), {"x": 1})
+    assert d.behavior == "deny" and "could not complete" in d.message and "same way" in d.message
+    assert ctx.prompter.requests == []
+
+
+def _managed_hook(ctx, out, *, managed=True, typ="callback"):
+    spec = HookSpec("callback", callback=lambda p: out, managed=managed)
+    ctx.hook_runner = HookRunner()
+    ctx.hook_runner.register(HookEvent.PRE_TOOL_USE, HookMatcherGroup(None, [spec]))
+    return spec
+
+
+def test_managed_pretooluse_deny_with_continue_false_ends_turn(ctx, run):
+    """01 R7 (2.1.296): org policy stops the whole turn, not just the call."""
+    out = {"continue": False, "stopReason": "policy stop", "hookSpecificOutput": {"permissionDecision": "deny"}}
+    _managed_hook(ctx, out)
+    d = run(BASH, {"command": "make deploy"})
+    assert d.behavior == "deny" and ctx.extra.pop("end_turn_request") == "policy stop"
+    _managed_hook(ctx, out, managed=False)  # an ordinary hook only refuses the call
+    assert run(BASH, {"command": "make deploy"}).behavior == "deny" and "end_turn_request" not in ctx.extra
+    _managed_hook(ctx, {"hookSpecificOutput": {"permissionDecision": "deny"}})  # managed, but continue not false
+    run(BASH, {"command": "make deploy"})
+    assert "end_turn_request" not in ctx.extra

@@ -207,20 +207,35 @@ class ShellSnapshot:
         """Write the snapshot script. ``shadows`` maps a command name to a
         replacement command line (03 R37 binary shadowing hook). Returns False
         (and leaves no file) if the login shell could not be interrogated."""
+        # The login shell runs in its own process group with output in a temp file, never a
+        # pipe: ``subprocess.run(capture_output=True, timeout=...)`` kills only the shell on
+        # timeout and then waits for pipe EOF, which never comes if the user's profile left
+        # a background process holding the pipe. The whole group is killed afterwards, so
+        # capturing leaves no processes behind either way.
         try:
-            proc = subprocess.run(
-                [user_shell, "-l", "-c", _CAPTURE_SCRIPT],
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                env=env,
-                stdin=subprocess.DEVNULL,
-            )
+            with tempfile.TemporaryFile() as out:
+                proc = subprocess.Popen(
+                    [user_shell, "-l", "-c", _CAPTURE_SCRIPT],
+                    stdout=out,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                )
+                try:
+                    code: int | None = proc.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    code = None
+                finally:
+                    _kill_group(proc)
+                    proc.wait()
+                out.seek(0)
+                captured = out.read().decode("utf-8", errors="replace")
         except (OSError, subprocess.SubprocessError):
             return False
-        if proc.returncode != 0:
+        if code != 0:
             return False
-        lines = ["# harnesslab shell snapshot (generated; safe to delete)", proc.stdout.rstrip("\n")]
+        lines = ["# harnesslab shell snapshot (generated; safe to delete)", captured.rstrip("\n")]
         for name, replacement in (shadows or {}).items():
             lines.append(f"{name}() {{ {replacement} \"$@\"; }}")
         lines.append(_PKILL_GUARD % {"pid": os.getpid()})
@@ -400,13 +415,13 @@ class ShellRunner:
                 return
             status = "completed" if code == 0 else "failed"
             task.meta["notified"] = True  # notified below; generic on_finish listeners skip it
-            tasks.finish(task.id, status, result={"exit_code": code})
-            notes.notify(
+            notes.notify(  # queue before finishing, so "no running tasks" implies "result queued"
                 task.id,
                 status,
                 f'Background command "{command[:120]}" finished with exit code {code}.',
                 result=f"Output file: {out_path}",
             )
+            tasks.finish(task.id, status, result={"exit_code": code})
 
         threading.Thread(target=waiter, name=f"shell-task-{task.id}", daemon=True).start()
         return task.id

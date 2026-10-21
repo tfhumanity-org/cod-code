@@ -1,6 +1,8 @@
 # 10 — Computer use: native layer (functional specification, macOS arm64)
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
+>
+> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section.
 
 ---
 
@@ -67,6 +69,8 @@ ProbeResult {
 
 Secure field; foreign process owns element; window on another Space; window minimised; app hidden; sheet-dimmed area; popup menu open; context menu open; listed element covered; user active in app; focus did not follow; AX write was a silent no-op; toolkit ignores background drag; compositor transform active; recent hardware keydown would misdirect; secure input started mid-string; … Each is tagged either *raw-fallback-allowed* or *block*.
 
+*(changed in desktop 3.x)* Added reasons: a sheet or modal is attached to the target window; a foreign overlay sits above the granted window; the target lies outside the current Space; the user is busy in a different window of that app; the front window cannot be raised without covering the user. The background-drag reason now names the toolkit family explicitly. Confidence: observed.
+
 ### 2.5 Helper protocol
 
 Newline-delimited JSON-RPC 2.0 on stdin/stdout; stderr lines forwarded as debug logs.
@@ -74,10 +78,11 @@ Newline-delimited JSON-RPC 2.0 on stdin/stdout; stderr lines forwarded as debug 
 | Method | Params (fields) | Purpose |
 |---|---|---|
 | `probe` | — | capability report: window-server API present & verified, auth envelope available, focus-without-raise, AX window lookup, AX trusted |
-| `dispatchRaw` | `pid, windowId, kind, winLocalPt, button, count, modifiers, toWinLocalPt, viaWinLocalPts, dx, dy, ticks, keyName, text, typeBudgetMs, focusedTarget, partOfTextWrite, mouseVariant, hostPid, dryRun` | synthesise mouse/key/text events and post to the target process |
+| `dispatchRaw` | `pid, windowId, kind, winLocalPt, button, count, modifiers, toWinLocalPt, viaWinLocalPts, dx, dy, ticks, keyName, text, typeBudgetMs, focusedTarget, partOfTextWrite, mouseVariant, hostPid, dryRun` (+ one Chromium mouse-routing field, changed in desktop 3.x) | synthesise mouse/key/text events and post to the target process |
 | `keyWindowSpoof` | `phase: begin|check|repair|end`, `pressed`, … | make a window behave as key without raising |
 | `bringWindowToActiveSpace` | `windowId, dryRun, …` | move a window across Spaces |
 | `wakeChromiumCompositor` | `pid, windowId, …` | force an occluded Chromium/Electron window to paint |
+| `keyFocusTransferRefusal` (new in desktop 3.x) | — | cheap check: is the user typing, i.e. would moving keyboard focus now be refused |
 
 Errors: `{id, error: {message, data: {code}}}` with a closed code set (API unavailable, permission denied, invalid params, foreign pid, …).
 
@@ -126,9 +131,10 @@ Errors: `{id, error: {message, data: {code}}}` with a closed code set (API unava
 - **R5.2 Window cover** (purpose inferred): snapshot panel tied to a window id, likely to mask flicker during background manipulation.
 - **R5.3 Session halo**: coloured halo around another app's window; hue = string hash of session id mod 360; label = first 8 chars of session id; exposed as `halo_attach`/`halo_detach`.
 - **R5.4 Esc**: CLI installs a keyboard event tap on the main run loop (requires Accessibility); `notifyExpectedEscape` suppresses the agent's own Esc. Desktop registers an app-level global Escape shortcut while a lock is held, with a counter absorbing synthetic presses; handler stops the lock holder and all app-scope holders.
-- **R5.5 Collision watch**: observe app-activation notifications; report when the user activates a driven app.
-- **R5.6 User-activity gating**: seconds since last input event → "user active in app"; helper reports "user actively typing" (JS retries with backoff); recent hardware keydown blocks to avoid misdirected keys.
+- **R5.5 Collision watch**: observe app-activation notifications; report when the user activates a driven app. *(changed in desktop 3.x)* The report no longer causes the lock to be dropped; it is logged and the hold is kept, and collisions are handled per action instead (09 R8.3). Confidence: observed.
+- **R5.6 User-activity gating**: seconds since last input event → "user active in app"; helper reports "user actively typing" (JS retries with backoff); recent hardware keydown blocks to avoid misdirected keys. *(changed in desktop 3.x)* Before focus-moving actions the host polls the helper's `keyFocusTransferRefusal` check every 100 ms, within a time budget, until the user stops typing. Confidence: observed.
 - **R5.7 Background menu guard**: an AX observer watches for menus the agent opened in background apps and closes them (tracking which were closed vs. left to the user).
+- **R5.8 Native window click-through (changed in desktop 3.x).** The native layer MUST expose a way to make the host's own native overlay windows ignore the mouse, so the click-through step (09 R9.3) covers them as well as web windows. Confidence: observed.
 
 ### 3.6 Threading and timeouts
 
@@ -252,6 +258,7 @@ def resolve_prepare_capture(allowed, host, quality, w, h, preferred, auto, do_hi
 | Crash-loop pause | 300 s |
 | Cancel grace | 700 ms |
 | User-typing retry | 6 × 400 ms |
+| Focus-transfer poll (desktop 3.x) | 100 ms, budgeted |
 | Unsupported cache | 3 hits → 5 s |
 | Halo hue / label | hash mod 360 / first 8 chars |
 
@@ -279,6 +286,7 @@ def resolve_prepare_capture(allowed, host, quality, w, h, preferred, auto, do_hi
 8. **T8 — Respect run loop and TCC identity**: pump CFRunLoop during calls under Node/Bun, time out every native promise, know the responsible process, disclaim for untrusted children.
 9. **T9 — Chromium apps need care**: enable manual accessibility, wait for the web AX tree, wake occluded compositors.
 10. **T10 — Closed telemetry vocabularies**: clamp roles, enumerate reason codes and method names so app content never leaks into analytics.
+11. **T11 — Give the supervisor a cheap "is the user busy?" probe.** A light helper method that answers whether focus transfer would be refused lets the host wait politely for the user instead of failing or fighting for focus.
 
 ---
 
@@ -290,3 +298,4 @@ def resolve_prepare_capture(allowed, host, quality, w, h, preferred, auto, do_hi
 - The alternative native mouse variant and an "offscreen primer" mouse sequence are unexplained.
 - Watch-record and teach-overlay native paths were not analysed.
 - An attested IPC channel in the general native binding (possibly to a privileged helper) was not traced.
+- *(desktop 3.x)* The helper binary roughly halved in size; the cause was not investigated. Watch-record native paths (now gated) and non-macOS executors remain out of scope.

@@ -37,6 +37,24 @@ Protocol with the loop (design choices, spec silent):
   ``ctx.extra["retry_wake"]`` (01 R24). ``ctx.extra["on_retry"]`` receives each
   ``RetryStatusEvent`` (the "callback" half of 01 R24).
 
+2.1.304 additions:
+
+* 01 R18: ``CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS`` caps overloaded backoff and
+  widens the non-persistent retry-after abort threshold to
+  ``max(60 s, ceil(max_delay x (1 + RETRY_AFTER_EPSILON)))``; in persistent mode every
+  single wait (retry-after included) is capped at 6 h and
+  ``CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS`` bounds the total capacity wait.
+* 01 R18a: usage-limit wait budget (persistent mode,
+  ``CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS``; unset = old behaviour) with
+  its own ledger (``RetryCounters.usage_limit_waited_ms``). The 429's reset time and
+  overage state are read from adapter-set attributes ``usage_limit_reset_s`` and
+  ``overage`` (``"allowed"`` / ``"allowed_warning"`` / other) on the ``APIError`` -
+  a design choice, since the FINAL ``APIError`` signature has no such fields.
+* 01 R25a: MCP tool-schema quarantine (``quarantine_mcp_schema``): a 400 naming the
+  input schema of an MCP tool in the request (by ``tools.<index>`` or by name) makes
+  that tool go out with a bare object schema for the rest of the conversation
+  (``ctx.extra["mcp_schema_quarantine"]``, at most 8; ``api.request`` honours it).
+
 Deferred: stream liveness timers (01 R13) belong to a real network adapter;
 the policy table already handles their outcomes (``STALLED`` / ``TIMEOUT``).
 Cloud-provider / API-key-helper / workload-identity refresh (01 R22) share the
@@ -50,7 +68,9 @@ from __future__ import annotations
 
 import enum
 import logging
+import math
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Iterator, Literal, Mapping
@@ -87,6 +107,14 @@ PERSISTENT_WAIT_CAP_MS = 6 * 60 * 60 * 1000
 PERSISTENT_CAPACITY_CAP_MS = 5 * 60 * 1000
 PERSISTENT_STATUS_EVERY_S = 30
 MAX_CREDENTIAL_REFRESHES = 2
+RETRY_AFTER_EPSILON = 0.05  # design choice: the spec's "(1 + epsilon)" margin is not quantified
+MAX_QUARANTINED_MCP_SCHEMAS = 8  # 01 R25a
+OVERAGE_ALLOWED = frozenset({"allowed", "allowed_warning"})
+MCP_QUARANTINE_NOTICE = (
+    "The API rejected the input schema of MCP tool {tool}. For the rest of this conversation it is sent "
+    "without parameters: the model can still call it but cannot see its arguments. Fix the server's "
+    "tool schema and start a new conversation to restore it."
+)
 
 #: 01 R21: sources that keep retrying on 529. Everything else fails at once.
 FOREGROUND_SOURCES = frozenset(
@@ -172,6 +200,8 @@ class RetryCounters:
     latched_off_betas: set[str] = field(default_factory=set)  # 01 R25
     stripped_thinking: bool = False
     nonstreaming: bool = False
+    waited_ms: float = 0.0  # persistent capacity waits (CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS)
+    usage_limit_waited_ms: float = 0.0  # 01 R18a: separate ledger for hard usage limits
 
 
 # ------------------------------------------------------------------ pure policy
@@ -203,6 +233,61 @@ def backoff_ms(
     if retry_after_s is not None:
         d = max(d, retry_after_s * 1000)
     return d
+
+
+def overloaded_max_delay_ms(env: Mapping[str, str]) -> int | None:
+    """01 R18: ``CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS`` (since 2.1.296), or ``None``."""
+    v = env_int(env, "CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS", 0, lo=0)
+    return v or None
+
+
+def retry_after_abort_s(env: Mapping[str, str]) -> float:
+    """01 R18: non-persistent retry-after abort threshold, widened when the overloaded
+    maximum delay is raised."""
+    mx = overloaded_max_delay_ms(env)
+    if mx is None:
+        return float(RETRY_AFTER_ABORT_S)
+    return float(max(RETRY_AFTER_ABORT_S, math.ceil(mx / 1000 * (1 + RETRY_AFTER_EPSILON))))
+
+
+def usage_limit_reset_s(err: APIError) -> float | None:
+    """01 R18a: seconds until a hard usage limit resets, when the 429 reports one."""
+    if err.status != 429 and err.kind != ErrorKind.RATE_LIMIT:
+        return None
+    v = getattr(err, "usage_limit_reset_s", None)
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+_TOOL_INDEX = re.compile(r"tools\.(\d+)")
+
+
+def quarantine_mcp_schema(err: APIError, req: ModelRequest, ctx: SessionContext) -> tuple[ModelRequest, str] | None:
+    """01 R25a / 01#T13: if ``err`` rejects the input schema of an MCP tool in ``req``,
+    quarantine it (bare object schema, no eager-input-streaming flag) for the rest of
+    the conversation and return ``(rewritten request, tool name)``; else ``None``."""
+    if not (err.status == 400 or err.kind == ErrorKind.BAD_REQUEST) or "input_schema" not in err.message:
+        return None
+    names = [t.get("name", "") for t in req.tools]
+    target: str | None = None
+    m = _TOOL_INDEX.search(err.message)
+    if m and int(m.group(1)) < len(names):
+        target = names[int(m.group(1))]
+    if target is None:
+        target = next((n for n in names if n and n in err.message), None)
+    quarantined: list[str] = ctx.extra.setdefault("mcp_schema_quarantine", [])
+    if not target or not target.startswith("mcp__") or target in quarantined:
+        return None
+    if len(quarantined) >= MAX_QUARANTINED_MCP_SCHEMAS:
+        return None
+    quarantined.append(target)
+    return req.replace(tools=[quarantined_schema(t) if t.get("name") == target else t for t in req.tools]), target
+
+
+def quarantined_schema(tool_schema: dict[str, Any]) -> dict[str, Any]:
+    """The 01 R25a bare form of a tool schema."""
+    out = {k: v for k, v in tool_schema.items() if k != "eager_input_streaming"}
+    out["input_schema"] = {"type": "object", "properties": {}}
+    return out
 
 
 def _is_overloaded(err: APIError) -> bool:
@@ -522,6 +607,12 @@ def plan_retry(
             latched.add(err.rejected_beta)  # 01 R25: latched off for the conversation
             counters.latched_off_betas.add(err.rejected_beta)
             return RetryPlan("retry", req.replace(betas=[b for b in req.betas if b != err.rejected_beta]))
+        if (q := quarantine_mcp_schema(err, req, ctx)) is not None:  # 01 R25a
+            new_req, tool = q
+            notice = SystemNoticeEvent("mcp_schema_quarantined", MCP_QUARANTINE_NOTICE.format(tool=tool), {"tool": tool})
+            return RetryPlan("retry", new_req, 0.0, notice)
+        if persistent and (plan := _usage_limit_plan(err, req, counters, ctx, limit)) is not None:  # 01 R18a
+            return plan
         if _is_signature_error(err) and not counters.stripped_thinking:
             counters.stripped_thinking = True
             return RetryPlan("retry", strip_thinking(req))
@@ -584,15 +675,54 @@ def plan_retry(
     if counters.attempt >= limit:
         return fail
     ra = err.retry_after_s
-    if ra is not None and ra > RETRY_AFTER_ABORT_S and not persistent:
+    if ra is not None and ra > retry_after_abort_s(env) and not persistent:
         return fail
     base = env_int(env, "CLAUDE_CODE_OVERLOADED_RETRY_BASE_DELAY_MS", BACKOFF_BASE_MS) if overloaded else BACKOFF_BASE_MS
     cap = BACKOFF_CAP_MS
     if persistent and (overloaded or err.status == 429):
         cap = PERSISTENT_CAPACITY_CAP_MS
+    if overloaded and (mx := overloaded_max_delay_ms(env)) is not None:
+        cap = mx
     delay = backoff_ms(counters.attempt, ra, base=base, cap=cap, rng=ctx.extra.get("retry_rng"))
     if persistent:
-        delay = min(delay, PERSISTENT_WAIT_CAP_MS)
+        delay = min(delay, PERSISTENT_WAIT_CAP_MS)  # every single wait, retry-after included (2.1.304)
+        budget = env_int(env, "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS", 0, lo=0)
+        if budget:
+            left = budget - counters.waited_ms
+            if left <= 0:
+                return fail
+            delay = min(delay, left)
+        counters.waited_ms += delay
+    return RetryPlan("retry", req, delay)
+
+
+def _usage_limit_plan(err: APIError, req: ModelRequest, counters: RetryCounters, ctx: SessionContext, limit: int) -> RetryPlan | None:
+    """01 R18a (persistent mode): hard usage limit with a known reset. ``None`` = not
+    applicable (no reset known, or no budget configured: the pre-2.1.301 behaviour)."""
+    reset_s = usage_limit_reset_s(err)
+    budget = env_int(ctx.env, "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", 0, lo=0)
+    if reset_s is None or not budget:
+        return None
+    if counters.attempt >= limit:
+        return RetryPlan("fail", error=err)
+    remaining = budget - counters.usage_limit_waited_ms
+    reset_ms = reset_s * 1000
+    if reset_ms <= remaining:
+        delay = min(reset_ms, PERSISTENT_WAIT_CAP_MS)
+    elif getattr(err, "overage", None) in OVERAGE_ALLOWED and remaining > 0:
+        normal = backoff_ms(counters.attempt, None, cap=PERSISTENT_CAPACITY_CAP_MS, rng=ctx.extra.get("retry_rng"))
+        delay = min(remaining, normal)
+    else:
+        mins = math.ceil(reset_s / 60)
+        return RetryPlan(
+            "fail",
+            error=APIError(
+                ErrorKind.RATE_LIMIT,
+                f"Usage limit reached; it resets in about {mins} min, which is beyond the configured wait budget.",
+                status=429,
+            ),
+        )
+    counters.usage_limit_waited_ms += delay
     return RetryPlan("retry", req, delay)
 
 

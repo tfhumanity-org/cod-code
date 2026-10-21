@@ -39,6 +39,7 @@ from harnesslab.api.caching import (
     caching_disabled,
     choose_ttl,
     estimate_uncached_tail,
+    messages_ttl,
     place_message_breakpoint,
 )
 from harnesslab.config import env_int, env_truthy
@@ -250,14 +251,19 @@ def _last_user_prompt(state: LoopState) -> str:
 
 
 def tool_schemas(ctx: SessionContext, model_id: str) -> list[dict[str, Any]]:
-    """Enabled tools; deferred tools only once discovered via ToolSearch (03 R54)."""
+    """Enabled tools; deferred tools only once discovered via ToolSearch (03 R54).
+    MCP tools whose schema the API rejected go out in bare form (01 R25a)."""
+    from harnesslab.api.retry import quarantined_schema  # same package; lazy to avoid an import cycle
+
+    quarantined = set(ctx.extra.get("mcp_schema_quarantine") or ())
     out = []
     for t in ctx.tools:
         if not t.is_enabled(ctx):
             continue
         if getattr(t, "should_defer", False) and not getattr(t, "always_load", False) and t.name not in ctx.discovered_tools:
             continue
-        out.append(t.api_schema(model_id))
+        schema = t.api_schema(model_id)
+        out.append(quarantined_schema(schema) if t.name in quarantined else schema)
     return out
 
 
@@ -316,11 +322,15 @@ def build_model_request(
         ttl = choose_ttl(
             env, ctx.settings, query_source=params.query_source,
             is_subscriber=bool(ctx.extra.get("is_subscriber")), agent_ttl=ctx.extra.get("agent_cache_ttl"),
+            allow_1h=ctx.extra.get("allow_1h_cache", True) is not False, provider=ctx.extra.get("provider"),
         )
+        msg_ttl = messages_ttl(env, ttl)  # 01 R44a: message tail may be shorter-lived
         skip_write = bool(ctx.extra.get("fork_skip_cache_write"))
-        idx = place_message_breakpoint(messages, ttl, skip_write=skip_write)
-        if ttl == "1h":
+        idx = place_message_breakpoint(messages, msg_ttl, skip_write=skip_write)
+        if ttl == "1h":  # system/tool breakpoints keep R44's TTL; the beta follows them
             betas.append(EXTENDED_TTL_BETA)
+            system = [SystemBlock(b.text, {**b.cache_control, "ttl": ttl}) if b.cache_control else b for b in system]
+        metadata["cache_ttl"] = {"system": ttl, "messages": msg_ttl}  # liveness estimates honour the split
         tail = estimate_uncached_tail(messages, idx, "fork_skip_write" if skip_write else "normal")
         metadata["uncached_tail"] = {"tokens": tail.tokens, "reason": tail.reason}
     for m in messages:

@@ -422,3 +422,64 @@ def test_agents_md_nested_lazy_loading(ictx):
     ictx.extra.pop("nested_sent")
     _w(cwd / "pkg" / "sub" / "AGENTS.md", "different")
     assert [a.payload["content"] for a in I.nested_memory_attachments(ictx, [str(target)])] == ["pkg agents", "different", "sub native"]
+
+
+# ---------------------------------------------------------------- 2.1.304 revision of 02 R21a
+
+
+def test_instruction_files_setting_wins_over_legacy_alias(ictx):
+    _w(ictx.cwd / "AGENTS.md", "cross-tool rules")
+    ictx.settings = Settings.from_dict({I.INSTRUCTION_FILES_SETTING: "claude-md"})
+    assert I.agents_md_mode(ictx) == I.AGENTS_MODE_NATIVE
+    assert I.discover_instruction_files(ictx) == []
+    # the legacy key is read only when instructionFiles is unset
+    ictx.settings = Settings.from_dict({I.INSTRUCTION_FILES_SETTING: "claude-md-or-agents-md", I.AGENTS_MD_SETTING: "claude-md"})
+    assert [f.content for f in I.discover_instruction_files(ictx)] == ["cross-tool rules"]
+    ictx.settings = Settings.from_dict({I.AGENTS_MD_SETTING: "claude-md"})
+    assert I.agents_md_mode(ictx) == I.AGENTS_MODE_NATIVE
+
+
+def test_dot_claude_agents_md_is_a_discovery_location(ictx):
+    _w(ictx.cwd / ".claude" / "AGENTS.md", "dot-claude agents")
+    files = I.discover_instruction_files(ictx)  # default mode, no native file here
+    assert [(f.path, f.content) for f in files] == [(ictx.cwd / ".claude" / "AGENTS.md", "dot-claude agents")]
+    assert ictx.extra["agents_md_detected"] == [str(ictx.cwd / ".claude" / "AGENTS.md")]
+    _w(ictx.cwd / "AGENTS.md", "top agents")
+    assert [f.content for f in I.discover_instruction_files(ictx)] == ["top agents", "dot-claude agents"]
+    # a native file in the directory suppresses both in the default mode
+    _w(ictx.cwd / "CLAUDE.md", "native")
+    assert [f.content for f in I.discover_instruction_files(ictx)] == ["native"]
+
+
+def test_dot_claude_agents_md_dedupes_against_native_in_both_mode(ictx):
+    _w(ictx.cwd / ".claude" / "AGENTS.md", "same\n")
+    _w(ictx.cwd / "CLAUDE.md", "same")
+    ictx.settings = Settings.from_dict({I.INSTRUCTION_FILES_SETTING: "claude-md-and-agents-md"})
+    assert [f.path for f in I.discover_instruction_files(ictx)] == [ictx.cwd / "CLAUDE.md"]
+    target = _w(ictx.cwd / "pkg" / "x.py", "")
+    _w(ictx.cwd / "pkg" / ".claude" / "AGENTS.md", "pkg text")
+    _w(ictx.cwd / "pkg" / "CLAUDE.md", "pkg text")
+    assert [a.payload["path"] for a in I.nested_memory_attachments(ictx, [str(target)])] == [str(ictx.cwd / "pkg" / "CLAUDE.md")]
+
+
+def test_managed_only_mode_keeps_only_managed_and_memory(ictx, home, tmp_path):
+    managed = tmp_path / "managed"
+    _w(managed / "CLAUDE.md", "managed rules")
+    _w(managed / ".claude" / "rules" / "m.md", "---\npaths: ['pkg/**']\n---\nmanaged conditional")
+    ictx.extra["managed_dir"] = str(managed)
+    _w(home / ".claude" / "CLAUDE.md", "user rules")
+    _w(home / ".claude" / "rules" / "u.md", "user rule")
+    _w(ictx.cwd / "CLAUDE.md", "project")
+    _w(ictx.cwd / "AGENTS.md", "agents")
+    _w(ictx.cwd / "CLAUDE.local.md", "local")
+    _w(ictx.cwd / ".claude" / "rules" / "p.md", "---\npaths: ['pkg/**']\n---\nproject conditional")
+    target = _w(ictx.cwd / "pkg" / "a.py", "")
+    _w(ictx.cwd / "pkg" / "CLAUDE.md", "nested project")
+    ictx.settings = Settings.from_dict({I.INSTRUCTION_FILES_SETTING: "managed-only"})
+    assert I.managed_only(ictx)
+    files = I.discover_instruction_files(ictx)
+    assert [(f.type, f.content) for f in files] == [("Managed", "managed rules")]
+    assert ictx.extra["agents_md_detected"] == [str(ictx.cwd / "AGENTS.md")]  # still detected
+    assert [r.content for r in I.conditional_rules(ictx)] == ["managed conditional"]
+    nested = I.nested_memory_attachments(ictx, [str(target)])
+    assert [a.payload["content"] for a in nested] == ["managed conditional"]

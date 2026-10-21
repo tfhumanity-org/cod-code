@@ -4,7 +4,8 @@ Implements spec 06 §2.5 (``.claude/agents/*.md`` keys: name, description, tools
 disallowedTools incl. ``Agent(a,b)`` spawn allowlist and ``mcp__srv`` families,
 model inherit/alias/id, effort, permissionMode, maxTurns, skills,
 initialPrompt, memory, background, omitClaudeMd, isolation, mcpServers, hooks
-(top-level PreToolUse refused), color, cacheTtl; name validation), collision
+(top-level PreToolUse refused), color, cacheTtl, autoCompactWindow (06 R18a /
+05 R5a: a ceiling on the subagent's compaction window; ``"auto"`` = none); name validation), collision
 precedence built-in < plugin < user < project < flag < policy, 06 R25
 (built-ins: general-purpose, Explore, Plan, a web-fetch agent; statusline /
 guide agents optional), 06 R6 (case/format-insensitive type resolution with
@@ -76,6 +77,7 @@ class AgentDefinition:
     required_mcp: list[str] = field(default_factory=list)  # 06 R7
     color: str | None = None
     cache_ttl: str | None = None
+    auto_compact_window: int | None = None  # 06 R18a / 05 R5a ceiling (since 2.1.296)
 
 
 class AgentDefinitionError(ValueError):
@@ -202,6 +204,11 @@ def parse_agent_file(path: Path, source: AgentSource) -> AgentDefinition:
     mcp = d.get("mcpServers")
     mcp_servers = mcp if isinstance(mcp, list) else ([mcp] if mcp else [])
     model = d.get("model")
+    acw = d.get("autoCompactWindow")
+    if acw in (None, "", "auto"):
+        acw = None
+    elif not isinstance(acw, int) or isinstance(acw, bool) or acw <= 0:
+        raise AgentDefinitionError(f"agent {name!r}: autoCompactWindow must be \"auto\" or a positive token count")
     return AgentDefinition(
         name=name,
         description=desc,
@@ -226,6 +233,7 @@ def parse_agent_file(path: Path, source: AgentSource) -> AgentDefinition:
         required_mcp=as_list(d.get("requiredMcpServers")),
         color=d.get("color") or None,
         cache_ttl=d.get("cacheTtl") or None,
+        auto_compact_window=acw,
     )
 
 

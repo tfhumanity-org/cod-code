@@ -413,3 +413,72 @@ def test_default_pool_adds_agent_and_skill_tools():
     names = [t.name for t in default_tools()]
     assert names[: len(core_tools())] == [t.name for t in core_tools()]
     assert {"Agent", "SendMessage", "TaskStop", "Skill"} <= set(names)
+
+
+# --------------------------------------------------------------------- 2.1.296-2.1.301 (03 R49a, R36a)
+
+
+def test_read_allow_large_returns_whole_file_in_one_call(bctx, project):
+    p = project / "big.txt"
+    p.write_text("".join(f"this is line number {i}\n" for i in range(1, 3001)))
+    bctx.env = {"CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS": "500"}
+    _, paged = run(bctx, ReadTool(), file_path=str(p))
+    assert "Partial view" in paged.text()
+    _, r = run(bctx, ReadTool(), file_path=str(p), allow_large=True)  # not deduped against the paged read
+    assert not r.is_error and "Partial view" not in r.text() and "3000\tthis is line number 3000" in r.text()
+    e = bctx.ledger.get(str(p))
+    assert e.allow_large and not e.partial_view
+    _, again = run(bctx, ReadTool(), file_path=str(p), allow_large=True)
+    assert "File unchanged" in again.text()  # same identity -> dedup
+    _, rng = run(bctx, ReadTool(), file_path=str(p), offset=10, limit=2000, allow_large=True)
+    assert rng.text().startswith("10\t") and "2009\t" in rng.text() and not rng.is_error
+
+
+def test_read_allow_large_bypasses_byte_cap_but_not_context_room(bctx, project):
+    p = project / "huge.txt"
+    p.write_text("y" * 100 + "\n" + ("z" * 99 + "\n") * 3000)  # > 256 KiB
+    _, r = run(bctx, ReadTool(), file_path=str(p))
+    assert r.is_error and "KiB" in r.text()
+    _, r = run(bctx, ReadTool(), file_path=str(p), allow_large=True)
+    assert not r.is_error and r.text().startswith("1\t" + "y" * 100)
+    bctx.extra["context_window"] = 1000
+    bctx.ledger = ReadLedger()
+    _, r = run(bctx, ReadTool(), file_path=str(p), allow_large=True)
+    assert r.is_error and "remaining context" in r.text()
+
+
+def _fake_rg(tmp_path, script: str) -> str:
+    rg = tmp_path / "fake-rg"
+    rg.write_text("#!/bin/sh\n" + script)
+    rg.chmod(0o755)
+    return str(rg)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell script stands in for ripgrep")
+def test_grep_abnormal_exit_is_an_error_not_no_matches(bctx, project, tmp_path, monkeypatch):
+    from harnesslab.tools.builtin import grep as G
+
+    fake = _fake_rg(tmp_path, "echo 'boom' >&2\nexit 2\n")
+    monkeypatch.setattr(G.shutil, "which", lambda name: fake)
+    _, r = run(bctx, GrepTool(), pattern="x", path=str(project))
+    assert r.is_error and "search failed" in r.text() and "No matches" not in r.text()
+    fake2 = _fake_rg(tmp_path, f"echo '{project}/a.py'\nexit 2\n")  # results, then a failure: keep them
+    monkeypatch.setattr(G.shutil, "which", lambda name: fake2)
+    _, r = run(bctx, GrepTool(), pattern="x", path=str(project))
+    assert not r.is_error and "a.py" in r.text()
+    fake3 = _fake_rg(tmp_path, "exit 1\n")  # status 1 = genuinely no matches
+    monkeypatch.setattr(G.shutil, "which", lambda name: fake3)
+    _, r = run(bctx, GrepTool(), pattern="x", path=str(project))
+    assert not r.is_error and "No files found" in r.text()
+
+
+def test_glob_walk_failure_is_an_error_not_no_files(bctx, project, monkeypatch):
+    from pathlib import Path
+
+    def broken(self, pattern):
+        raise PermissionError("denied")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(Path, "glob", broken)
+    _, r = run(bctx, GlobTool(), pattern="*.py")
+    assert r.is_error and "search failed" in r.text()

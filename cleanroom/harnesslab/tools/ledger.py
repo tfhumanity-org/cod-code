@@ -76,6 +76,7 @@ class LedgerEntry:
     seeded_from_context: bool = False
     hit_limit: bool = False
     size: int = 0
+    allow_large: bool = False  # 03 R49a: part of a Read call's identity
 
 
 class StalenessVerdict(str, enum.Enum):
@@ -201,6 +202,7 @@ class ReadLedger:
         partial: bool,
         hit_limit: bool = False,
         seeded: bool = False,
+        allow_large: bool = False,
     ) -> None:
         """Record what the model was shown. ``text`` is the full file text."""
         nbytes = len(text.encode("utf-8", "surrogatepass"))
@@ -216,6 +218,7 @@ class ReadLedger:
                 seeded_from_context=seeded,
                 hit_limit=hit_limit,
                 size=nbytes,
+                allow_large=allow_large,
             ),
         )
 
@@ -260,7 +263,7 @@ class ReadLedger:
             ),
         )
 
-    def read_dedup(self, path: str, offset: int | None, limit: int | None) -> str | None:
+    def read_dedup(self, path: str, offset: int | None, limit: int | None, allow_large: bool = False) -> str | None:
         """``None`` | ``"unchanged"`` | ``"already_in_context"`` (R21).
 
         Entries the harness wrote without the model seeing the full text
@@ -270,7 +273,7 @@ class ReadLedger:
         e = self.get(key)
         if e is None or e.not_in_model_context:
             return None
-        if e.offset != offset or e.limit != limit:
+        if e.offset != offset or e.limit != limit or e.allow_large != allow_large:  # 03 R49a identity
             return None
         if _safe_mtime(key) != e.mtime:
             return None

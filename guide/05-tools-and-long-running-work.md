@@ -1,13 +1,14 @@
 # 05 — Tools and long-running work
 
-> Behaviour described here is as of Claude Code CLI **2.1.295** (desktop app 2.31226.1) and may change in later builds.
-> Citations point into `spec/`: `[03 R17]` = requirement R17 of `spec/03-*.md`; `[03#T3]` = takeaway T3; `[03 §4.2]` = section 4.2; `[Δ38]` = item 38 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it.
+> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
+> Citations point into `spec/`: `[03 R17]` = requirement R17 of `spec/03-*.md`; `[03#T3]` = takeaway T3; `[03 §4.2]` = section 4.2; `[Δ38]` = item 38 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
 
 > **TL;DR**
 > - **Ask for independent reads and searches together.** Read-only calls run in parallel, up to 10 at once. Anything that writes runs serially, in order [03 R9–R14] [01 R10].
 > - **Edit only works on a file the agent has fully read.** The harness checks content hashes, so formatters rarely break edits. When they do, the fix is "Read, then retry" [03 R17–R22].
 > - **Every Bash call is a fresh shell.** The working directory carries over between calls; exported variables do not [03 R38–R39].
-> - **Never sleep-poll.** Commands that time out move to the background instead of dying. Use background runs, Monitor, or desktop PR tools for waiting [03 R40–R42] [06 R46].
+> - **Never sleep-poll.** Commands that time out move to the background instead of dying. Use background runs, Monitor, or desktop PR tools for waiting. The launch result now tells the agent outright not to poll the output file [03 R40–R42] [06 R43, R46].
+> - **A failed search is now an error, not "no matches"** [03 R36a]. Believe an empty result.
 > - **MCP tools load lazily via ToolSearch**, so ten servers cost little prompt space. Their outputs are capped at about 25k tokens [03 R54–R56] [07 §4.5].
 
 ---
@@ -50,14 +51,17 @@ The matcher is lenient, and then restores the file's own style:
 - **Deleting a line** (empty `new_string`) also removes the trailing newline [03 R30].
 - **Multiple matches fail** unless `replace_all` is set. The error states the count [03 R31], and the fix is more surrounding context.
 - **Encoding, BOM and line endings are preserved** [03 R33]. `.ipynb` must go through NotebookEdit.
+- **Legacy encodings are refused, not rewritten** (since 2.1.299). Edit and NotebookEdit refuse files that aren't valid UTF-8 or UTF-16LE (Windows-1252, Shift-JIS, GBK and so on). Write won't silently convert such files, or UTF-16BE files, to another encoding [03 R33]. If you have legacy-encoded sources, convert them in a deliberate commit, or tell the agent to use a tool such as `iconv` (inferred).
 - **A subagent cannot write `REPORT*.md`, `SUMMARY*.md`, `FINDINGS*.md` or `ANALYSIS*.md`.** It is told to return the text instead [03 R34].
 
 ### Read limits
 - Default **2,000 lines**, a 256 KiB cap and **25,000 tokens** (`CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS`) [03 R48].
 - A whole-file read over the cap auto-paginates, with a banner giving the next offset. An explicit range over the cap is an error [03 R49].
-- Images are downscaled to ≤2000×2000 and cost roughly one token per 28×28-pixel tile [03 R51].
-- PDFs: at most 20 pages per call, and `pages` is required above 10 [03 R52].
-- Re-reading an unchanged file with the same range returns a short "unchanged" stub [03 R21].
+- **`allow_large: true`** returns a text file (or range) over those caps in one call, bounded only by what still fits in context. The guidance reserves it for when the whole file is genuinely needed [03 R49a] [03#T14]. It's the escape hatch for "Edit needs a full read" on a big file, but every token lands in your context, so don't make it a habit (inferred).
+- Images are downscaled to ≤2000×2000 and cost roughly one token per 28×28-pixel tile [03 R51]. Image sources over 128 MB are refused before decoding [03 R51a].
+- PDFs: at most 20 pages per call, and `pages` is required above 10 [03 R52]. Optional caps on rendered pages per message and per turn exist (`CLAUDE_CODE_FILE_READ_MAX_PDF_PAGES_PER_MESSAGE`, `CLAUDE_CODE_FILE_READ_MAX_PDF_PAGES_PER_TURN`, the latter defaulting to 300 once a per-message cap is set). They apply only when a request-size guard is active, and how that guard switches on wasn't traced [03 R52a].
+- `.xlsm`, `.parquet`, `.epub` and `.heic` are now refused as binary instead of coming back as garbled text [03 R50].
+- Re-reading an unchanged file with the same range returns a short "unchanged" stub [03 R21]. After a successful Edit or Write the agent is told not to re-read the file to check it [03 R20].
 
 ## 3. Big outputs spill to files
 
@@ -66,6 +70,7 @@ The harness spills rather than truncates [03#T7]:
 - **Any tool result over its budget** is saved to `<project-state>/<session>/tool-results/<tool_use_id>.txt|json`. The budget is 50k chars by default and 128k for Bash. The agent gets a `<persisted-output>` block holding the size, the path and a ~2 KB preview [03 R23–R24].
 - **More than 200k chars across one batch:** the largest results are spilled first [03 R25].
 - **Grep** returns 250 matches by default (`head_limit`, 0 = unlimited) and truncates lines at 500 columns. **Glob** returns ≤100 paths, newest first [03 R35–R36].
+- **A crashed search is an error.** Since 2.1.301, if the search program dies before producing a result, Grep and Glob report that the search failed instead of returning an empty "no matches" [03 R36a] [03#T13]. An empty result now really means empty.
 
 **What to do:**
 - Let the agent page a spilled file with Grep or ranged Reads instead of re-running the command.
@@ -99,9 +104,13 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 - A subagent's command is killed on timeout instead [03 §4.5]. Tell subagents to background long builds explicitly.
 
 **Background runs.**
-- `run_in_background` streams output to a task file. The agent is notified on completion and may Read the file for interim output [03 R41] [06 R43].
+- `run_in_background` streams output to a task file, and the agent is notified on completion [03 R41] [06 R43].
+- **In interactive sessions the agent is told not to poll the output file or sleep while waiting.** It should read the file only when you ask, or when it needs an early signal such as a "ready" line or a port number [03 R41] [06 R43] [03#T15]. "Start the server in the background and tell me when it's listening" is the right shape (inferred).
 - You can background a running command with a keystroke [03 R41].
 - Background shells live for 10 minutes by default [06 R43].
+- **On exit, background commands get 1.5 s.** Anything still running 1.5 s after the stop request is force-killed [03 R41a] [06 R43a]. Don't rely on a background process to outlive the session; use a real service manager (inferred).
+- In remote sessions with a background deadline, a `run_in_background` command keeps running after the reply until it finishes or times out, but processes detached with `nohup` or `&` are stopped a few minutes after the reply [03 R41a]. Use `run_in_background`, not `&`.
+- After you press Stop, plugin-originated commands that would otherwise move to the background end instead [06 R43b].
 - As of this build, checking on background work doesn't block: a status check replaced the old blocking wait [Δ39].
 
 **Never sleep-poll.**
@@ -121,10 +130,13 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 ## 6. Dev servers and the browser pane (desktop)
 
 - **Declare your dev servers in `.claude/launch.json`.** The desktop app starts them with a `PORT` environment variable [00 R8] [00 §5]. Make your server honour `$PORT` and you get parallel sessions on non-colliding ports for free (inferred).
-- **The preview pane** is an embedded browser with its own storage partition per tab, automated through DevTools: accessibility-tree reads, input events, script evaluation, viewport emulation [00 R8].
-  - Navigating to a new origin needs per-origin approval [00 R8].
-  - `$BROWSER` inside the session points at a shim that only opens **loopback URLs on ports the session owns** [00 R7]. `open http://localhost:3000` from a test script lands in the pane, but other hosts are declined.
-- **Prefer real tools over pixels.** The guidance ranks dedicated MCP tools and CLIs above browser DOM tools, and browser DOM tools above clicking on screenshots [09#T13]. Each screenshot costs up to ~1,568 tokens [09 §4.1]. If your app has a CLI or an API for the thing you're checking, document it (chapter 07).
+- **The browser pane** (the server is now called "Claude Browser"; "Claude Preview" is the old name) is an embedded browser automated through DevTools: accessibility-tree reads, input events, script evaluation, viewport emulation [00 R8] [00 R8f]. Its tools mirror the browser-extension set (`navigate`, `computer`, `find`, `form_input`, `read_page`, `get_page_text`, tabs, console and network reads, `browser_batch`), plus `preview_start`/`preview_stop`/`preview_list`/`preview_logs` for dev servers [00 R8f].
+  - **It isn't only for localhost any more.** It can open docs, staging or deployed sites without a dev server, unless your organisation blocks browser tools. It's a staged rollout, live in the reference build [00 R8a].
+  - **Storage is per workspace or session, not per tab**, and **ephemeral by default**: sign-ins vanish when the session ends. A Settings option switches to a shared, persisted mode so logins survive, and the app offers it when a login is lost [00 R8b]. Shared mode trades isolation for convenience [00 §6].
+  - **Origin approvals are graded.** New origins need approval. Private-network origins (a router, an intranet page) need one approval to be *read* and a separate one to be *trusted* for interaction [00 R8c] [00#T10].
+  - **HTML files the agent edits open in the pane automatically** (an auto-open setting, on by default). The pane can also show published artifact pages and local static HTML [00 R8d].
+- **`$BROWSER` is conditional now.** The bridge is under a staged rollout and is skipped when you already have `$BROWSER` set or policy disables deep links; a live 3.1623.0 session had neither variable set [00 R4]. When it is on, the shim sends **loopback URLs on ports the session owns** to the pane. Anything it declines, or doesn't hear back about within 3 s, opens in your normal OS browser, so URLs are never silently dropped [00 R7]. `open http://localhost:3000` from a test script lands in the pane when the bridge is active; other hosts go to your browser.
+- **Prefer real tools over pixels.** The guidance ranks dedicated MCP tools and CLIs above browser DOM tools, and browser DOM tools above clicking on screenshots [09#T13]. Pane screenshots have a bigger budget than computer use: up to 2,576 px on the long edge and about 4,784 tokens each, against ~1,568 for computer use [00 R8e] [09 §4.1]. Prefer `read_page`/`get_page_text` when text will do (inferred). If your app has a CLI or an API for the thing you're checking, document it (chapter 07).
 
 ## 7. ToolSearch, deferred tools and MCP
 
@@ -137,12 +149,21 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 - Deferred schemas don't sit in the prompt [03 §6].
 - Server connection is non-blocking by default; startup doesn't wait on slow servers when tool search is available [07 R19] [Δ50].
 - A server whose tool has a schema the API rejects loses only that tool [07 R18].
+- **A bad schema no longer poisons the conversation.** If a request fails with a 400 that names one MCP tool's input schema, that tool is sent with a bare schema for the rest of the conversation and the request is retried (at most 8 tools per conversation). The model can still call it but can't see its parameters, and you're told to fix the server and start a new conversation [01 R25a] [01#T13]. Before 2.1.300, every later turn failed with the same 400. When you see that notice, fix the schema; don't keep working around it (inferred).
+- Reloading a tool through ToolSearch no longer changes the cached prefix [01 R45a].
 - What does cost you: servers marked to always load, which go in the prefix and connect blocking [07 §4.4], and **MCP instructions**, which are re-injected after compaction [05 §4.5].
 
 **MCP limits to know.**
 - Output is capped at **25,000 tokens** (`MAX_MCP_OUTPUT_TOKENS`), with a footer telling the agent to paginate or filter [07 R23] [07 §4.5]. `ENABLE_MCP_LARGE_OUTPUT_FILES` spills large outputs to files instead.
-- Descriptions are capped at 2,048 chars (`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`) up front, with a larger budget once loaded [07 R18] [Δ51]. If you write an MCP server, put the key "when to use" text in the first couple of sentences (inferred).
+- Descriptions, and server instructions sent up front, are capped at **4,096 chars** by default (16,384 on a first-party path; it was 2,048) via `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` [07 R18]. Anthropic's own first-party servers aren't cut [07 R18]. If you write an MCP server, put the key "when to use" text in the first couple of sentences (inferred).
+- A server tool can end the agent's turn through result metadata. The blockable form still runs your Stop hooks, which can keep the turn going [07 R18a] [01 R7a].
 - Idle timeout is 30 min for stdio servers and 5 min for remote ones. An interrupted call reports **"outcome unknown, verify before retrying"** [07 R21–R22]. Treat it that way yourself.
+
+## 8. Networks, gateways and unattended runs
+
+- **Request bodies are gzip-compressed by default** on the first-party API (bodies of 4,096 chars or more). Compression is skipped behind an HTTP proxy, a unix socket, mTLS or a custom CA, and it switches itself off for the process if the server rejects a compressed body. `CLAUDE_CODE_GZIP_REQUEST_BODIES=0` disables it, `=1` forces it, and `CLAUDE_CODE_GZIP_REQUEST_BODY_LEVEL` (1–9) sets the level [01 R58a]. If a corporate middlebox mangles requests, try `=0` first (inferred).
+- **Idle stream timeouts.** First-party traffic aborts a silent byte stream after 180 s. Behind a custom `ANTHROPIC_BASE_URL` or a third-party provider the limit is at least 300 s, since 2.1.299. `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` overrides both, clamped to 10 s – 30 min [01 R13]. Raise it for a slow gateway rather than disabling the watchdog (inferred).
+- **Unattended retry mode and usage limits.** In persistent retry mode (`CLAUDE_CODE_RETRY_WATCHDOG`), `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS` caps the total time spent sleeping on hard usage limits; unset means unlimited. If the reset is further away than what's left of the budget, the request fails at once, unless overage is allowed, in which case it waits a short while and retries [01 R18a] [01#T14]. `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` bounds the total wait overall, and every single wait is capped at 6 h [01 R18]. Set both for overnight jobs so a usage limit can't park a run for a day (inferred).
 
 ## Gotchas
 
@@ -155,3 +176,7 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 - **Trailing whitespace in `new_string` disappears** outside Markdown files [03 R28].
 - **Shell edits aren't checkpointed** [05 R47]. `sed -i` through the harness is previewed as a diff with a base-hash check [03 R45], but rewind won't undo it.
 - **Desktop PR work: never ask the agent to poll CI.** The host polls, and the agent is told not to schedule or poll CI itself [08 §3.1].
+- **Legacy-encoded files can't be edited** [03 R33]. Convert them first.
+- **Background processes die 1.5 s after the session exits** [03 R41a].
+- **Browser-pane logins don't persist by default** [00 R8b]. Switch the pane's storage to shared if you're tired of signing in.
+- **`$BROWSER` may not be set at all** in a desktop session [00 R4]. Don't build a workflow that assumes `open http://localhost:…` always lands in the pane.

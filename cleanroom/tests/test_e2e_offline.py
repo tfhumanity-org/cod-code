@@ -34,7 +34,7 @@ import pytest
 from harnesslab.model.scripted import ScriptedModel, call, say, turn
 from harnesslab.permissions.types import PermissionAnswer, PermissionMode
 from harnesslab.session import Engine, create_session_context
-from harnesslab.types import MessageEvent, SystemNoticeEvent, TerminalReason, Usage
+from harnesslab.types import Message, MessageEvent, SystemNoticeEvent, TerminalReason, Usage
 from harnesslab.util.text import REMINDER_OPEN
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell required")
@@ -209,7 +209,12 @@ def test_subagent_returns_result_with_continuation_handle(project, config_dir):
         say("Done."),
         say("Done."),
     ])
-    ctx = create_session_context(model, cwd=project, config_dir=config_dir, prompter=lambda r: PermissionAnswer("allow"))
+    # forks are on by default and force every agent async in an interactive session
+    # (06 R26); this test needs a foreground agent, so forks are switched off
+    ctx = create_session_context(
+        model, cwd=project, config_dir=config_dir, prompter=lambda r: PermissionAnswer("allow"),
+        env={"CLAUDE_CODE_FORK_SUBAGENT": "0"},
+    )
     eng = Engine(ctx)
     events = eng.run("how many files?")
 
@@ -227,8 +232,14 @@ def test_subagent_returns_result_with_continuation_handle(project, config_dir):
     while ctx.tasks.running_count() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert ctx.tasks.running_count() == 0
-    note = "\n".join(m.text() for m in ctx.notifications.drain())
+    # The completion goes through the single notification queue (06 §4.4). If the child
+    # finished before the parent's last round started, that round already folded the
+    # notification into the conversation; otherwise it is still queued. Both are correct.
+    queued = [m.text() for m in ctx.notifications.drain()]
+    folded = [m.text() for m in eng.items if isinstance(m, Message) and m.origin == "task-notification"]
+    note = "\n".join(queued + folded)
     assert handle in note and "Done." in note
+    assert len([t for t in queued + folded if handle in t]) == 1  # delivered exactly once
     # the continuation saw the child's earlier exchange (06#T2: resume from its transcript)
     child_requests = [r for r in model.requests if any("And directories?" in t for t in request_texts(r))]
     assert child_requests and any("Count the files" in t for t in request_texts(child_requests[0]))
@@ -278,3 +289,36 @@ def test_skill_is_listed_invoked_and_its_grant_expires(project, config_dir):
     eng.run("once more")
     assert (project / "again.txt").exists()
     assert asked[-1].startswith("Bash:touch")  # layer expired at the new user message
+
+
+# Regression tests for the two interleavings that made the test above flaky. Each one
+# forces an ordering that only happened occasionally under full-suite load.
+
+
+def test_subagent_handle_when_parent_folds_the_notification(project, config_dir, monkeypatch):
+    """The resumed child finishes before the parent's last round folds the queue."""
+    import harnesslab.loop.query as Q
+
+    real = Q.fold_pending_inputs
+
+    def slow(state, ctx, deps):
+        if ctx.agent_id is None and any("resumed" in str(getattr(m, "content", "")) for m in state.items[-2:]):
+            time.sleep(0.5)
+        return real(state, ctx, deps)
+
+    monkeypatch.setattr(Q, "fold_pending_inputs", slow)
+    test_subagent_returns_result_with_continuation_handle(project, config_dir)
+
+
+def test_subagent_notification_is_queued_before_task_finishes(project, config_dir, monkeypatch):
+    """A slow enqueue must not let "no running tasks" be observed before the result is queued."""
+    from harnesslab.agents.notifications import NotificationQueue
+
+    real = NotificationQueue.notify
+
+    def late(self, *a, **k):
+        time.sleep(0.3)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(NotificationQueue, "notify", late)
+    test_subagent_returns_result_with_continuation_handle(project, config_dir)

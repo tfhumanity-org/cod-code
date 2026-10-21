@@ -103,7 +103,11 @@ class AutoCompactor:
     # ------------------------------------------------------------ levels
 
     def levels(self, items: list[ConversationItem], ctx: SessionContext) -> Levels:
-        win = resolve_window(ctx.env, ctx.settings, model_id=ctx.model_id, model_window=self.context_window)
+        agent = ctx.extra.get("agent_definition")  # 05 R5a: a subagent may compact earlier
+        win = resolve_window(
+            ctx.env, ctx.settings, model_id=ctx.model_id, model_window=self.context_window,
+            agent_ceiling=getattr(agent, "auto_compact_window", None),
+        )
         return levels_from_env(ctx.env, win.window, self.context_window, self.max_output, context_tokens(items))
 
     def _notice(self, st: CompactionState, text: str) -> None:

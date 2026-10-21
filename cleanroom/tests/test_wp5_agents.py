@@ -338,6 +338,7 @@ def test_build_fork_is_cache_identical(ctx):
 
 
 def test_fork_launch_gated_and_async(ctx, scripted):
+    ctx.env = {"CLAUDE_CODE_FORK_SUBAGENT": "0"}  # 06 R26: on by default, "0" opts out
     with pytest.raises(LaunchRefused, match="not enabled"):
         launcher().launch(ctx, AgentInput("d", "p", subagent_type="fork"))
     with_bg(ctx)
@@ -473,3 +474,46 @@ def test_async_child_is_headless_unless_bubbling(ctx, scripted):
     launcher(run_query=runner).launch(ctx, AgentInput("d", "p"))
     assert ctx.notifications.wait(5)
     assert runner.calls[0][1].permissions.headless
+
+
+def test_definition_mcp_entries_match_whole_server_name():
+    """06 R17a (2.1.299): ``mcp__srv`` in tools/disallowedTools is not a prefix."""
+    t1, t2, t3 = NamedTool("mcp__a__x"), NamedTool("mcp__a__b__x"), NamedTool("mcp__a___x")
+    t1.mcp_server_name, t2.mcp_server_name, t3.mcp_server_name = "a", "a__b", "a_"
+    only_a = AgentDefinition("a", "d", tools=["mcp__a"])
+    assert names(filter_tools([t1, t2, t3], only_a, is_async=False, is_teammate=False, depth=1)) == ["mcp__a__x"]
+    star = AgentDefinition("s", "d", tools=["mcp__a__b__*"])
+    assert names(filter_tools([t1, t2, t3], star, is_async=False, is_teammate=False, depth=1)) == ["mcp__a__b__x"]
+    deny = AgentDefinition("d", "d", disallowed_tools=["mcp__a"])
+    assert names(filter_tools([t1, t2, t3], deny, is_async=False, is_teammate=False, depth=1)) == ["mcp__a__b__x", "mcp__a___x"]
+
+
+
+def test_forks_default_on_and_async_forcing_rules(ctx):
+    """06 R26 (2.1.302/2.1.304): default on; env 0 / host / server switches turn them
+    off; forced-async only when enabled via env or the session is interactive."""
+    from harnesslab.agents.launcher import forks_enabled, forks_force_async
+
+    ctx.env = {}
+    assert forks_enabled(ctx) and forks_force_async(ctx)  # interactive default
+    ctx.is_interactive = False
+    assert forks_enabled(ctx) and not forks_force_async(ctx)  # headless: forks, but foreground agents stay
+    ctx.env = {"CLAUDE_CODE_FORK_SUBAGENT": "1"}
+    assert forks_force_async(ctx)  # explicit opt-in still forces async
+    ctx.env = {"CLAUDE_CODE_FORK_SUBAGENT": "0"}
+    assert not forks_enabled(ctx) and not forks_force_async(ctx)
+    ctx.env = {}
+    ctx.extra["forks_off_noninteractive"] = True
+    assert not forks_enabled(ctx)
+    ctx.is_interactive = True
+    assert forks_enabled(ctx)
+    ctx.extra["forks_disabled"] = True  # e.g. an MCP-serve host
+    assert not forks_enabled(ctx)
+
+
+def test_headless_session_keeps_foreground_agents_with_forks_on(ctx, scripted):
+    ctx.is_interactive = False
+    with_bg(ctx)
+    scripted.add(say("sync answer"))
+    res = launcher().launch(ctx, AgentInput("d", "p", run_in_background=False))
+    assert not isinstance(res, AgentAsyncLaunched)

@@ -251,3 +251,37 @@ def test_passthrough_carries_rule_suggestion():
 )
 def test_sensitive_paths(path, sensitive):
     assert is_sensitive_path(path, cwd=CWD) is sensitive
+
+
+# ---------------------------------------------------------------- mounted drives (R16a, since 2.1.304)
+
+
+@pytest.mark.parametrize(
+    "target,dangerous",
+    [
+        ("/Volumes/Backup", True),  # the volume itself
+        ("/Volumes/Backup/Photos", True),  # top-level entry of a mounted drive
+        ("/Volumes/Backup/Photos/2020", False),
+        ("/System/Volumes/Data", True),
+        ("/mnt", True),
+        ("/mnt/data", True),
+        ("/mnt/c/Users", True),  # WSL drive letter
+        ("/mnt/c/Users/me/project", False),
+        ("/mnt/data/sub", False),
+        ("/media/me/usb", True),
+        ("/media/me/usb/file", True),
+        ("/run/media/me/usb/dir", True),
+        ("/run/media/me/usb/dir/deeper", False),
+    ],
+)
+def test_mounted_drive_removal_targets(target, dangerous):
+    assert is_dangerous_removal_target(target, cwd=CWD, home=HOME) is dangerous
+
+
+def test_mounted_drive_prompt_can_be_disabled():
+    env = {"CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT": "1"}
+    assert not is_dangerous_removal_target("/Volumes/Backup/Photos", cwd=CWD, home=HOME, env=env)
+    assert is_dangerous_removal_target("/", cwd=CWD, home=HOME, env=env)  # other cases unaffected
+    assert check("rm -rf /Volumes/Backup/Photos").behavior == "ask"
+    off = check_bash("rm -rf /Volumes/Backup/Photos", PermissionContext(), cwd=CWD, home=HOME, env=env)
+    assert off.behavior != "ask" or not isinstance(off.reason, SafetyCheckReason)

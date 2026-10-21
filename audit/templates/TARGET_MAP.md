@@ -1,5 +1,5 @@
 # Target map
-- **Project:** <name> @ <commit sha> · **Audited:** <date> · **Reference:** cod-code @ <sha> (Claude Code 2.1.295)
+- **Project:** <name> @ <commit sha> · **Audited:** <date> · **Reference:** cod-code @ <sha> (Claude Code 2.1.304)
 - **Intent:** <what this harness is for: interactive CLI / IDE / autonomous worker / library / …> — drives the N/A decisions
 - **Stack:** <language, runtime, model SDK/provider, key deps>
 - **Run:** `<how to run the harness>` · **Test:** `<test command>` · **Lint/typecheck:** `<cmd>`

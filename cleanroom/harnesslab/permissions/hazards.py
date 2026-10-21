@@ -1,6 +1,7 @@
 """Hazard data: circuit-breaker table and sensitive paths (WP3).
 
 Implements spec 04 §2.4 (circuit-breaker table), 04 R16 (dangerous removal),
+04 R16a (mounted volumes / drives, since 2.1.304),
 04 R18 (sensitive write paths, classifier-approvable even in acceptEdits;
 exempt ``.claude/{skills,agents,commands,worktrees}``), 04 R19 (apply breaker
 properties), 04 §2.1 (acceptEdits shell commands).
@@ -127,10 +128,39 @@ def is_agent_settings_file(path: str, *, cwd: str) -> bool:
     return len(parts) >= 2 and parts[-2] == ".claude" and parts[-1] in SETTINGS_FILE_NAMES
 
 
+#: 04 R16a: mount containers -> (depths below the container that are mount points,
+#: e.g. ``/media/<user>/<vol>`` is depth 2). A path is a hazard when it is the
+#: container itself, a mount point, or a top-level entry of a mount point. Design
+#: choice: ``/mnt/<x>/<y>`` counts only when ``<x>`` is a one-letter drive (WSL).
+MOUNT_CONTAINERS: dict[str, tuple[int, ...]] = {
+    "/Volumes": (1,),
+    "/System/Volumes": (1,),
+    "/mnt": (1,),
+    "/media": (1, 2),
+    "/run/media": (2,),
+}
+
+
+def is_mounted_drive_target(full: str) -> bool:
+    """04 R16a: the directory holding mount points, a mounted volume, or a top-level
+    entry of one (``/Volumes/X``, ``/Volumes/X/y``, ``/mnt/c/y``, ``/run/media/u/v/y``)."""
+    full = os.path.normpath(full)
+    for container, depths in MOUNT_CONTAINERS.items():
+        if full == container:
+            return True
+        if not full.startswith(container + "/"):
+            continue
+        rest = [x for x in full[len(container) + 1 :].split("/") if x]
+        if container == "/mnt":
+            return len(rest) == 1 or (len(rest) == 2 and len(rest[0]) == 1 and rest[0].isalpha())
+        return any(len(rest) <= d + 1 for d in depths)
+    return False
+
+
 _LEADING_EXPANSION = re.compile(r"^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*|\$\{?[0-9@*#?]|`|\$\()")
 
 
-def is_dangerous_removal_target(target: str, *, cwd: str, home: str) -> bool:
+def is_dangerous_removal_target(target: str, *, cwd: str, home: str, env: dict[str, str] | None = None) -> bool:
     """System roots, home, workspace root, or a target that may expand to empty.
 
     ``target`` is the *unexpanded* word from the command line (04 R16):
@@ -140,7 +170,9 @@ def is_dangerous_removal_target(target: str, *, cwd: str, home: str) -> bool:
       treated as dangerous;
     * ``/``, ``/usr``, ``~``, ``$HOME``-equivalents, ``.`` (the workspace root)
       and any ancestor of the workspace or home directory;
-    * the same paths followed by ``/*`` (removing everything inside them).
+    * the same paths followed by ``/*`` (removing everything inside them);
+    * mounted volumes and drives (04 R16a, ``is_mounted_drive_target``) unless
+      ``CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT`` is set in ``env``.
     """
     t = target.strip()
     if not t:
@@ -163,6 +195,11 @@ def is_dangerous_removal_target(target: str, *, cwd: str, home: str) -> bool:
     cwd_n = os.path.normpath(cwd)
     if full in SYSTEM_ROOTS or full == home_n or full == cwd_n:
         return True
+    if is_mounted_drive_target(full):
+        from harnesslab.config import env_truthy
+
+        if not env_truthy(env or {}, "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT"):
+            return True
     # ancestors of the workspace or home ("rm -rf .." from the project root)
     for protected in (cwd_n, home_n):
         if protected.startswith(full.rstrip(os.sep) + os.sep):

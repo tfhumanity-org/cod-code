@@ -156,6 +156,8 @@ class HookExecResult:
     classifier_context: str | None = None
     specific: dict[str, Any] = field(default_factory=dict)  # remaining hookSpecificOutput
     hook_name: str = ""
+    managed: bool = False  # produced by an org-managed hook (01 R7, set by the runner)
+    hook_type: str = ""  # the producing HookSpec.type (set by the runner)
 
 
 @dataclass

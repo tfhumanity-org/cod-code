@@ -20,6 +20,12 @@ Design choices
   ``parent_uuid=None``) so that, once appended, the transcript chain runs
   boundary -> summary -> kept rows and a resume reproduces the compacted view
   (05 §2.4, §4.7). Tool-use ids are unchanged, so pairing still holds.
+* 05 R19 (2.1.304) / 05#T13: every continuation message carries a
+  ``<tools-used-before-summary>`` element (sorted, de-duplicated tool names, comma
+  separated - the separator is our choice; empty element when none). Names are
+  gathered from tool-use blocks (client and server tools, i.e. any block with a
+  ``name`` and ``type`` ending in ``tool_use``) of the compacted items and merged with
+  the element of the previous summary, so the list accumulates across compactions.
 * The cache-sharing fork reads ``ctx.extra["cache_safe_params"]`` (``{"system":
   [SystemBlock], "tools": [schema]}``) recorded by the request builder; without
   it, or when the warm call fails, the cold path is used (05 R17).
@@ -28,6 +34,7 @@ Design choices
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import replace
 from typing import Any, Callable, Literal
@@ -186,14 +193,39 @@ def extract_summary_section(text: str) -> str:
     return t.strip()
 
 
-def continuation_message(summary: str, transcript_path: str, *, auto: bool) -> Message:
+TOOLS_USED_TAG = "tools-used-before-summary"
+_TOOLS_USED_RX = re.compile(rf"<{TOOLS_USED_TAG}>(.*?)</{TOOLS_USED_TAG}>", re.S)
+
+
+def tools_used_before(items: list[ConversationItem]) -> list[str]:
+    """05 R19: sorted, de-duplicated names of every tool called in ``items`` (client
+    and server tool-use blocks), merged with any earlier summary's element."""
+    names: set[str] = set()
+    for it in items:
+        if not isinstance(it, Message):
+            continue
+        if it.is_compact_summary:
+            for m in _TOOLS_USED_RX.finditer(it.text()):
+                names |= {n.strip() for n in m.group(1).split(",") if n.strip()}
+        for b in (it.content if isinstance(it.content, list) else []):
+            name = getattr(b, "name", None)
+            kind = getattr(b, "type", "")
+            if isinstance(name, str) and name and isinstance(kind, str) and kind.endswith("tool_use"):
+                names.add(name)
+    return sorted(names)
+
+
+def continuation_message(summary: str, transcript_path: str, *, auto: bool, tools_used: list[str] | None = None) -> Message:
     """``is_compact_summary`` user row; auto/reactive variants say: resume directly, no
-    questions, no recap (05 R20)."""
+    questions, no recap (05 R20). Always carries the 05 R19 tools-used element."""
+    used = ", ".join(sorted(set(tools_used or [])))
     text = (
         "This session continues an earlier conversation that ran out of context. "
         "A summary of that conversation follows.\n\n"
         f"Summary:\n{summary}\n\n"
-        f"The full earlier transcript is stored at {transcript_path} if exact details are needed."
+        f"The full earlier transcript is stored at {transcript_path} if exact details are needed.\n\n"
+        f"Tools already called before this summary (no need to search for them again):\n"
+        f"<{TOOLS_USED_TAG}>{used}</{TOOLS_USED_TAG}>"
     )
     if auto:
         text += (
@@ -468,7 +500,7 @@ def compact(
         logical_parent=items[-1].uuid if items else None,
         discovered_tools=sorted(ctx.discovered_tools),
     )
-    cont = continuation_message(summary, str(ctx.transcript_path), auto=trigger == "auto")
+    cont = continuation_message(summary, str(ctx.transcript_path), auto=trigger == "auto", tools_used=tools_used_before(items))
     hooks_out = _hook_attachments(ctx)
     return _finish(ctx, items, [boundary, cont, *attachments, *hooks_out], boundary, trigger, started)
 
@@ -536,7 +568,7 @@ def reactive_compact(
         kept = _fresh_copies(_flatten(groups[half:]))
         result: list[ConversationItem] = [boundary, *_truncation_marker(), *kept]
         return _finish(ctx, items, result, boundary, "reactive", started)
-    cont = continuation_message(summary, str(ctx.transcript_path), auto=True)
+    cont = continuation_message(summary, str(ctx.transcript_path), auto=True, tools_used=tools_used_before(_flatten(head)))
     result = [boundary, cont]
     if tail:
         result += [verbatim_tail_note(), *_fresh_copies(_flatten(tail))]
@@ -582,7 +614,7 @@ def partial_compact(
         logical_parent=items[-1].uuid if items else None,
         discovered_tools=sorted(ctx.discovered_tools),
     )
-    cont = continuation_message(summary, str(ctx.transcript_path), auto=False)
+    cont = continuation_message(summary, str(ctx.transcript_path), auto=False, tools_used=tools_used_before(to_sum))
     if direction == "up_to":
         result: list[ConversationItem] = [boundary, cont, *kept]
         anchor = cont.uuid

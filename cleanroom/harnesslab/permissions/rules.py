@@ -289,16 +289,37 @@ def mcp_server_of(tool_name: str) -> str | None:
     return rest.split("__", 1)[0] or None
 
 
-def mcp_rule_matches(rule: Rule, tool_name: str) -> bool:
-    """MCP rules (04 R10, 07 R17): ``mcp__srv`` names the whole server,
-    ``mcp__srv__*`` / ``mcp__srv__tool`` match by glob. Content patterns are not
-    allowed on MCP rules, so a rule with content never matches."""
+def tool_mcp_server(tool: Any) -> str | None:
+    """The *whole* normalized server name of an MCP tool. ``extensions.mcp.McpTool``
+    carries it as ``mcp_server_name`` (a normalized name may itself contain ``__``,
+    which the tool name alone cannot disambiguate); otherwise the name is parsed."""
+    server = getattr(tool, "mcp_server_name", None)
+    return server if isinstance(server, str) and server else mcp_server_of(getattr(tool, "name", ""))
+
+
+def mcp_rule_matches(rule: Rule, tool_name: str, *, server: str | None = None) -> bool:
+    """MCP rules (04 R10, 07 R17, since 2.1.299; 04 §4.3 ``mcp_rule_matches``):
+    ``mcp__srv`` names a whole server, ``mcp__srv__*`` / ``mcp__srv__tool`` match by
+    glob - and ``srv`` is compared against the server's **whole** normalized name,
+    never as a prefix (``mcp__a`` does not cover servers ``a__b`` or ``a_``; 04#T14).
+    ``server`` is that whole name when the caller knows it (``tool_mcp_server``).
+    A wildcard inside the rule's server part (deny/ask only, R10) still globs the
+    whole tool name. Content patterns are not allowed on MCP rules."""
     if rule.content is not None or not rule.tool_name.startswith("mcp__"):
         return False
-    server = mcp_server_of(tool_name)
-    if server is not None and rule.tool_name == f"mcp__{server}":
+    if rule.tool_name == tool_name:
         return True
-    return fnmatch.fnmatchcase(tool_name, rule.tool_name)
+    server = server or mcp_server_of(tool_name)
+    if server is None:
+        return False
+    if rule.tool_name == f"mcp__{server}":
+        return True
+    if rule.tool_name.startswith(f"mcp__{server}__"):
+        return fnmatch.fnmatchcase(tool_name, rule.tool_name)
+    rule_server = rule.tool_name[len("mcp__") :].partition("__")[0]
+    if any(ch in rule_server for ch in "*?["):
+        return fnmatch.fnmatchcase(tool_name, rule.tool_name)
+    return False
 
 
 # ------------------------------------------------------------------ dispatch
@@ -320,13 +341,13 @@ def _content_value(tool_name: str, field_name: str | None, input: dict[str, Any]
     return v if isinstance(v, str) else None
 
 
-def rule_names_tool(rule: Rule, tool_name: str, aliases: Iterable[str] = ()) -> bool:
+def rule_names_tool(rule: Rule, tool_name: str, aliases: Iterable[str] = (), *, mcp_server: str | None = None) -> bool:
     """Does the rule's tool part name this tool (directly, by alias, or as an MCP
-    server/family)?"""
+    server/family)? ``mcp_server`` is the tool's whole normalized server name."""
     if rule.tool_name == tool_name or rule.tool_name in aliases:
         return True
     if rule.tool_name.startswith("mcp__") and tool_name.startswith("mcp__"):
-        return mcp_rule_matches(Rule(rule.tool_name, None, rule.behavior, rule.source), tool_name)
+        return mcp_rule_matches(Rule(rule.tool_name, None, rule.behavior, rule.source), tool_name, server=mcp_server)
     return False
 
 
@@ -338,13 +359,14 @@ def rule_matches_call(
     cwd: str,
     aliases: Iterable[str] = (),
     content_field: str | None = None,
+    mcp_server: str | None = None,
 ) -> bool:
     """The single matcher shared by permission rules and hook ``if`` filters
     (04 R32): tool part first, then content by tool kind.
 
     Shell content rules use ``match_shell_content`` (compound-aware, see there).
     """
-    if not rule_names_tool(rule, tool_name, aliases):
+    if not rule_names_tool(rule, tool_name, aliases, mcp_server=mcp_server):
         return False
     if rule.content is None:
         return True
@@ -402,7 +424,7 @@ def match_shell_content(rule: Rule, command: str) -> bool:
 
 def matches_whole_tool(rule: Rule, tool: Tool) -> bool:
     """Whole-tool rule naming ``tool.name`` (or an alias, or an MCP server/family)."""
-    return rule.content is None and rule_names_tool(rule, tool.name, tool.aliases)
+    return rule.content is None and rule_names_tool(rule, tool.name, tool.aliases, mcp_server=tool_mcp_server(tool) if tool.name.startswith("mcp__") else None)
 
 
 def matches_content(rule: Rule, tool: Tool, input: dict[str, Any], *, cwd: str) -> bool:
@@ -410,7 +432,8 @@ def matches_content(rule: Rule, tool: Tool, input: dict[str, Any], *, cwd: str) 
     if rule.content is None:
         return False
     return rule_matches_call(
-        rule, tool.name, input, cwd=cwd, aliases=tool.aliases, content_field=tool.rule_content_field
+        rule, tool.name, input, cwd=cwd, aliases=tool.aliases, content_field=tool.rule_content_field,
+        mcp_server=tool_mcp_server(tool) if tool.name.startswith("mcp__") else None,
     )
 
 

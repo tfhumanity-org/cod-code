@@ -14,7 +14,8 @@ Shape (one iteration = one model round, 01 R2)::
     6  stream via deps.call_model; feed StreamAccumulator; each completed
        ToolUseBlock -> executor.add(); periodically yield executor.drain_completed()
     7  recovery ladder (loop.recovery.recovery_ladder) -> Continue | Terminal | None
-    8  no tool use -> Stop hooks (block -> STOP_HOOK_BLOCKING, cap 8 -> COMPLETED)
+    8  no tool use -> Stop hooks (block -> STOP_HOOK_BLOCKING; the 9th block with
+       cap 8 -> COMPLETED; prevent while aborted -> ABORTED_TOOLS)
     9  drain all tool results, PostToolBatch hooks, fold mid-turn user input
    10  max-turns check (turn_count + 1 > max_turns)
    11  state = state.next(NEXT_TURN, ...)
@@ -49,6 +50,10 @@ More design choices:
   ``rendered_system_prompt``. After a tool batch the loop honours
   ``ctx.extra["end_turn_request"]`` set by the permission layer (04 R22-R23)
   by recording a system row and ending ``COMPLETED`` (spec names no reason).
+* 01 R7a / 07 R18a (2.1.304): a tool result asking to end the turn "through Stop
+  hooks" (``end_turn == "completed_via_stop_hooks"``, set by ``extensions.mcp`` from
+  ``_meta["claude/endTurnHonorsStopHooks"]``) runs the Stop hooks first; a blocking
+  hook vetoes the end and the loop continues with its feedback (same block cap).
 * Hook payloads are built here (session_id, transcript_path, cwd,
   hook_event_name + event fields, 04 §2.8) so the loop does not depend on WP3.
 """
@@ -67,7 +72,8 @@ from harnesslab.interfaces import ToolExecutor, TurnInfo
 from harnesslab.loop import nudges
 from harnesslab.loop.context_layers import apply_layers
 from harnesslab.loop.recovery import recovery_ladder
-from harnesslab.loop.state import Continue, LoopState, QueryDeps, QueryParams, Terminal
+from harnesslab.config import env_int
+from harnesslab.loop.state import DEFAULT_STOP_HOOK_BLOCK_CAP, Continue, LoopState, QueryDeps, QueryParams, Terminal
 from harnesslab.model.base import (
     APIError,
     ContentBlockDelta,
@@ -296,21 +302,36 @@ def interruption_items(during_tools: bool, executor_results: list[Message]) -> l
     return [*executor_results, Message.user(nudges.interruption_text(during_tools), origin="interrupt")]
 
 
-def _tool_end_turn(executor: ToolExecutor) -> TerminalReason | None:
-    """01 R7: a tool may end / defer the turn or stop continuation."""
-    mapping = {
-        "completed": TerminalReason.COMPLETED,
-        "tool_deferred": TerminalReason.TOOL_DEFERRED,
-        "hook_stopped": TerminalReason.HOOK_STOPPED,
-    }
+_END_TURN_REASONS = {
+    "completed": TerminalReason.COMPLETED,
+    "tool_deferred": TerminalReason.TOOL_DEFERRED,
+    "hook_stopped": TerminalReason.HOOK_STOPPED,
+}
+#: 01 R7a / 07 R18a: end the turn only if the Stop hooks do not veto it.
+END_TURN_VIA_STOP_HOOKS = "completed_via_stop_hooks"
+
+
+def _tool_end_request(executor: ToolExecutor) -> str | None:
+    """The raw ``end_turn`` value a finished tool asked for, if any (01 R7)."""
     accessor = getattr(executor, "end_turn_request", None)  # StreamingToolExecutor (WP2)
     if callable(accessor):
-        return mapping.get(accessor() or "")
+        return accessor() or None
     for call in getattr(executor, "calls", []) or []:
         end = getattr(getattr(call, "outcome", None), "end_turn", None)
-        if end in mapping:
-            return mapping[end]
+        if end in _END_TURN_REASONS or end == END_TURN_VIA_STOP_HOOKS:
+            return end
     return None
+
+
+def _tool_end_turn(executor: ToolExecutor) -> TerminalReason | None:
+    """01 R7: a tool may end / defer the turn or stop continuation."""
+    return _END_TURN_REASONS.get(_tool_end_request(executor) or "")
+
+
+def _stop_prevented_reason(ctx: SessionContext) -> TerminalReason:
+    """01 R6 (2.1.304): a Stop hook preventing continuation after the turn's abort
+    signal fired ends the turn as ``aborted_tools``."""
+    return TerminalReason.ABORTED_TOOLS if ctx.abort.signal.aborted else TerminalReason.STOP_HOOK_PREVENTED
 
 
 def _is_blocked(items: list[ConversationItem], ctx: SessionContext, model_id: str) -> bool:
@@ -365,6 +386,7 @@ def run_query(
     the new user message. Every row produced is yielded *and* appended to the
     session transcript if ``ctx.transcript`` is set."""
     params = params or QueryParams(
+        stop_hook_block_cap=env_int(ctx.env, "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP", DEFAULT_STOP_HOOK_BLOCK_CAP, lo=1),
         max_turns=ctx.max_turns,
         max_budget_usd=ctx.max_budget_usd,
         is_subagent=ctx.agent_id is not None,
@@ -551,7 +573,7 @@ def run_query(
             blocking, extra = run_stop_hooks(state, assistant, ctx, deps)
             if blocking:
                 state.guards.stop_hook_block_count += 1
-                if state.guards.stop_hook_block_count >= params.stop_hook_block_cap:
+                if state.guards.stop_hook_block_count > params.stop_hook_block_cap:  # 01 R6: trips when exceeded
                     yield SystemNoticeEvent("stop_hook_cap", nudges.stop_hook_cap_warning(params.stop_hook_block_cap))
                     return (yield from end(TerminalReason.COMPLETED))
                 for it in extra:
@@ -562,7 +584,7 @@ def run_query(
                     return (yield from end(TerminalReason.MAX_TURNS))
                 continue
             if ctx.extra.pop("stop_prevented", None) is not None:
-                return (yield from end(TerminalReason.STOP_HOOK_PREVENTED))
+                return (yield from end(_stop_prevented_reason(ctx)))
             return (yield from end(TerminalReason.COMPLETED))
 
         # 9. drain tool results; the per-message budget (03 R25) is applied to the
@@ -597,8 +619,23 @@ def run_query(
             if res.prevent_continuation:
                 return (yield from end(TerminalReason.HOOK_STOPPED))
 
-        ended = _tool_end_turn(rnd.executor)
-        if ended is not None:
+        end_request = _tool_end_request(rnd.executor)
+        carried_stop_blocks = 0
+        if end_request == END_TURN_VIA_STOP_HOOKS:  # 01 R7a / 07 R18a: Stop hooks may veto
+            blocking, extra = run_stop_hooks(state, assistant, ctx, deps)
+            if not blocking:
+                if ctx.extra.pop("stop_prevented", None) is not None:
+                    return (yield from end(_stop_prevented_reason(ctx)))
+                return (yield from end(TerminalReason.COMPLETED))
+            state.guards.stop_hook_block_count += 1
+            if state.guards.stop_hook_block_count > params.stop_hook_block_cap:
+                yield SystemNoticeEvent("stop_hook_cap", nudges.stop_hook_cap_warning(params.stop_hook_block_cap))
+                return (yield from end(TerminalReason.COMPLETED))
+            for it in extra:  # the veto's feedback rides along into the next round
+                state.items.append(it)
+                yield emit(it)
+            carried_stop_blocks = state.guards.stop_hook_block_count  # survives the guard reset
+        elif (ended := _END_TURN_REASONS.get(end_request or "")) is not None:
             return (yield from end(ended))
 
         permission_stop = ctx.extra.pop("end_turn_request", None)
@@ -620,6 +657,8 @@ def run_query(
 
         # 11. next round
         state = state.next(TransitionReason.NEXT_TURN)
+        if carried_stop_blocks:  # consecutive vetoes of tool end-turn requests stay counted (01 R6)
+            state.guards.stop_hook_block_count, carried_stop_blocks = carried_stop_blocks, 0
 
 
 def _max_turns_attachment(state: LoopState, params: QueryParams, emit: Any) -> Iterator[LoopEvent]:

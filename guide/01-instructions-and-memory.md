@@ -1,6 +1,6 @@
 # 01 — Instructions and memory: what Claude actually sees
 
-> Behaviour described here is as of CLI 2.1.295 and may change. Every claim cites the functional spec in `spec/` as `[file Rn]` (requirement), `[file#Tn]` (takeaway) or `[Δ n]` (item n in `CHANGES-2.1.236-to-2.1.295.md`). "(inferred)" means the spec itself marks the point as inferred, or it is my reading of a gap in the spec.
+> Behaviour described here is as of CLI 2.1.304 and may change. Every claim cites the functional spec in `spec/` as `[file Rn]` (requirement), `[file#Tn]` (takeaway) or `[Δ n]` (item n in `CHANGES-2.1.236-to-2.1.295.md`). "(inferred)" means the spec itself marks the point as inferred, or it is my reading of a gap in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
 
 Most "Claude ignored my instructions" problems come from one of three causes. The file was never loaded. It was loaded but buried. Or it was a chat message that got summarised away. This chapter covers what gets loaded, in what order, and when. It also covers how to write instructions that still hold three compactions later, and how to use auto-memory without filling it with noise.
 
@@ -8,7 +8,7 @@ Most "Claude ignored my instructions" problems come from one of three causes. Th
 > - Instruction files load Managed → User → Project/Local (filesystem root down to cwd) → auto-memory index. **Later means more weight**, so the CLAUDE.md nearest your cwd wins ties [02 R15].
 > - In monorepos, use `.claude/rules/*.md` with `paths:` frontmatter. Those files stay out of context until a tool touches a matching path [02 R19]. Nested `CLAUDE.md` files arrive the turn **after** Claude first touches their subtree [02 R20].
 > - There is no truncation. Oversized files only trigger a warning and still cost you tokens. Over 4 MiB, the file is silently skipped [02 R18].
-> - `AGENTS.md` now loads by default in any directory that has no `CLAUDE.md` [02 R21a] [Δ 26]. If you keep both, import one from the other.
+> - `AGENTS.md` (or `.claude/AGENTS.md`) loads by default in any directory that has no `CLAUDE.md`. The `instructionFiles` option switches between native-only, either, both, and managed-only [02 R21a] [Δ 26]. If you keep both files under the default, import one from the other.
 > - Auto-memory means one fact per file plus a short `MEMORY.md` index (200 lines / 25 KB cap). At most 5 memories are recalled per turn, under a session budget [02 R24, R28]. Save surprises, not code facts.
 
 ---
@@ -90,13 +90,14 @@ The warning thresholds are generous. Treat them as a ceiling, not a target. Ever
 
 ## 5. AGENTS.md
 
-As of this build, a built-in extension that is on by default loads `AGENTS.md` with the same discovery, precedence and placement as `CLAUDE.md` [02 R21a] [Δ 26]. It has three modes, chosen by a setting (the spec doesn't name the key):
+A built-in extension that is on by default loads `AGENTS.md` with the same discovery, precedence and placement as `CLAUDE.md` [02 R21a] [Δ 26]. Both `AGENTS.md` and `.claude/AGENTS.md` are discovered. The mode is the extension's `instructionFiles` option, shown as "Project instructions", and it has four values [02 R21a]:
 
-- native file only;
-- **native file *or* `AGENTS.md` (the default):** a directory with no `CLAUDE.md` contributes its `AGENTS.md` instead;
-- both, de-duplicated when the contents are identical.
+- `claude-md`: native files only;
+- **`claude-md-or-agents-md` (the default):** a directory with no `CLAUDE.md` contributes its `AGENTS.md` instead;
+- `claude-md-and-agents-md`: both, de-duplicated when the contents are identical;
+- `managed-only`: project and user instruction files are dropped entirely, and only the organisation-managed `CLAUDE.md` and memory remain. This is meant for locked-down deployments [02#T13].
 
-Earlier builds (2.1.236 and before) only detected `AGENTS.md` and never loaded it [02 R21a]. **The trap:** under the default mode, a directory with both files loads only `CLAUDE.md`. If `AGENTS.md` is your canonical cross-tool file, make `CLAUDE.md` a thin wrapper:
+Earlier builds (2.1.236 and before) only detected `AGENTS.md` and never loaded it [02 R21a]. If someone reports that *none* of their repo instructions load, check whether `managed-only` is in force (inferred). **The trap:** under the default mode, a directory with both files loads only `CLAUDE.md`. If `AGENTS.md` is your canonical cross-tool file, make `CLAUDE.md` a thin wrapper:
 
 ```markdown
 @AGENTS.md
@@ -196,6 +197,6 @@ Memory writes are refused if they contain invisible or control characters or tex
 - **`--add-dir` doesn't load that directory's `CLAUDE.md`** unless `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` is set [02 R15].
 - **Nested `CLAUDE.md` arrives one turn late**, and a `Read` deny can withhold it entirely [02 R20].
 - **Explore and Plan subagents don't see project instructions** [06 R25].
-- **Having both `AGENTS.md` and `CLAUDE.md`** in one directory loads only `CLAUDE.md` by default [02 R21a].
+- **Having both `AGENTS.md` and `CLAUDE.md`** in one directory loads only `CLAUDE.md` by default. Set `instructionFiles` to `claude-md-and-agents-md` to load both [02 R21a].
 - **Overgrown `MEMORY.md`** is cut at 200 lines / 25 KB, and anything past the cut is invisible [02 R24]. Prune it, or ask Claude to consolidate.
 - **Memory is keyed by the canonical git root, not by branch** [02 R22]. Project memories written on one branch show up on every branch, and very likely in every worktree too (inferred).

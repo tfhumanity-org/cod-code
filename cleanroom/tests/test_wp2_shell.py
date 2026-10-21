@@ -233,3 +233,33 @@ def test_bash_read_only_uses_wp3_analysis(monkeypatch):
     assert tool.is_concurrency_safe({"command": "ls -la"}) is True
     assert tool.is_concurrency_safe({"command": "rm x"}) is False
     assert tool.classifier_projection({"command": "rm x"}) == "rm x"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_snapshot_capture_timeout_never_waits_on_leftover_processes(tmp_path):
+    """A login profile that leaves a background process holding stdout must not hang
+    capture past its timeout, and capture must not leave that process running."""
+    import signal
+
+    from harnesslab.tools.shell import ShellSnapshot
+
+    pidfile = tmp_path / "leftover.pid"
+    fake = tmp_path / "slow-login-shell"
+    fake.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {pidfile}\nsleep 30\n")
+    fake.chmod(0o755)
+    snap = ShellSnapshot(tmp_path / "snap.sh")
+    t0 = time.monotonic()
+    assert snap.capture(str(fake), timeout_s=1.0) is False
+    assert time.monotonic() - t0 < 15  # old behaviour: blocked until the sleeper exited (60 s)
+    assert not snap.exists()
+    leftover = int(pidfile.read_text())
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(leftover, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(leftover, signal.SIGKILL)
+        pytest.fail("capture left the login shell's background process running")

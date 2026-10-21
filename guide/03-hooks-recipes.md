@@ -1,14 +1,15 @@
 # 03 — Hooks: cheat-sheet and recipes
 
-> Behaviour described here is as of CLI 2.1.295 and may change. Citations point to the functional spec: `[04 R33]` = requirement, `[04 §2.9]` = data-model section, `[04#T9]` = takeaway, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap.
+> Behaviour described here is as of CLI 2.1.304 and may change. Citations point to the functional spec: `[04 R33]` = requirement, `[04 §2.9]` = data-model section, `[04#T9]` = takeaway, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
 
 Hooks are the only way to make something *always* happen. Instructions are suggestions the model weighs. A hook is a program the harness runs, whether the model remembers or not. Use them for invariants (never touch X, always format Y, don't stop while tests are red) and for feeding fresh state into context. Keep them fast, narrow and predictable. A slow or flaky hook taxes every single turn.
 
 > **TL;DR**
 > - Exit codes: **0** means success (stdout parsed as JSON, or used as context for SessionStart/UserPromptSubmit/Setup). **2** means block, and stderr goes to the model. **Anything else** is non-blocking, and stderr is shown only to you [04 R33].
-> - Hooks **fail open** by default. A crash, timeout or bad JSON doesn't block anything unless you set `onFailure: "block"` or `timeoutFailsClosed` [04 R33, R36].
+> - Ordinary command hooks **fail open** by default. A crash, timeout or bad JSON doesn't block anything unless you set `onFailure: "block"` or `timeoutFailsClosed` [04 R33, R36]. A few guards now fail closed on their own: plugin hooks that can't answer, and Windows guard hooks with no Git Bash [04 R33a].
 > - Narrow every hook with `matcher` (event field) and `if` (permission-rule syntax, e.g. `Bash(git push:*)`) so it only spawns when relevant [04 R31, R32].
 > - A hook "allow" **cannot** override deny rules, ask rules or safety checks, and in auto mode it still goes to the classifier. Hooks can only tighten [04 R35] [Δ 34].
+> - **`updatedInput` is validated like model input** since 2.1.300. Unknown keys are dropped, and a rewrite that fails validation **denies the call** [04 R35a]. Test your rewrites.
 > - Command hooks default to a **600 s** timeout, so set `timeout` yourself. Hooks run **outside the sandbox** with your full privileges [04 R36, R39].
 
 ---
@@ -51,7 +52,7 @@ Grouped by when they fire [04 §2.7]:
 |---|---|---|
 | **Tool lifecycle** | `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch` | Guard, rewrite input, format, add context |
 | **Permissions** | `PermissionRequest`, `PermissionDenied` | Answer prompts programmatically (headless); react to denials |
-| **Prompt** | `UserPromptSubmit`, `UserPromptExpansion` | Inject per-prompt context; block prompts |
+| **Prompt** | `UserPromptSubmit`, `UserPromptExpansion` | Inject per-prompt context; block prompts. UserPromptSubmit runs **before** skill and slash-command expansion [04 R34a] |
 | **Session** | `Setup`, `SessionStart`, `SessionEnd`, `ConfigChange`, `InstructionsLoaded` | Load state, env vars, cleanup |
 | **Turn end** | `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop` | Verifiers, "keep going" loops |
 | **Context** | `PreCompact`, `PostCompact` | Steer or block compaction |
@@ -71,7 +72,9 @@ Grouped by when they fire [04 §2.7]:
 |---|---|
 | `0` | Success. stdout is parsed as JSON if it can be. For `UserPromptSubmit`, `SessionStart` and `Setup`, plain stdout becomes model context |
 | `2` | **Block.** stderr goes to the model. `Stop`/`SubagentStop`: the model is told to keep going. `UserPromptSubmit`: the prompt is erased. `PreCompact`: compaction is blocked |
-| other | Non-blocking. stderr is shown to you only |
+| other | Non-blocking. stderr is shown to you only (with the fail-closed exceptions in §4) |
+
+Hook output over **1 MiB** isn't forwarded; a short note replaces it. This was seen on the plugin hook runner path [04 R33b]. Keep output short anyway.
 
 **JSON on stdout** [04 §2.9]. Top-level fields: `continue`, `suppressOutput`, `stopReason`, `decision` (`approve`/`block`), `systemMessage`, `reason`, `terminalSequence`, `hookSpecificOutput`. Or return `{ "async": true, "asyncTimeout": … }` to go background. Notable `hookSpecificOutput` fields by event:
 
@@ -81,7 +84,17 @@ Grouped by when they fire [04 §2.7]:
 - **PermissionRequest:** `decision: {behavior: "allow", updatedInput?, updatedPermissions?}` or `{behavior: "deny", message?, interrupt?}`.
 - **PermissionDenied:** `retry`. **CwdChanged/FileChanged:** `watchPaths`. **WorktreeCreate:** `worktreePath`. **MessageDisplay:** `displayContent`.
 
-**Merging** [04 R34, §4.7]. All hooks for an event run **in parallel on the same original input**. Command hooks are de-duplicated by command string. The first `deny` short-circuits. `ask` beats `allow`. For `updatedInput`, **last writer wins**. Hook output reaches the model wrapped as a system reminder [02 R30].
+**Merging** [04 R34, §4.7]. All hooks for an event run **in parallel on the same original input**. Command hooks are de-duplicated by command string. At most **12 prompt or agent hooks** of one event run at once; the rest queue (no cap is stated for command hooks) [04 R34]. The first `deny` short-circuits. `ask` beats `allow`. For `updatedInput`, **last writer wins**. Hook output reaches the model wrapped as a system reminder [02 R30].
+
+**Rewrites are validated** (since 2.1.300) [04 R35a] [07 R35a] [04#T13]. An `updatedInput` from PreToolUse or PermissionRequest is treated as if the model had sent it:
+- it is parsed against the tool's schema, and **unknown keys are dropped** with a warning;
+- keys in the harness-reserved namespace are refused;
+- the tool's own input validation runs;
+- if any of that fails, or the check throws, **the call is denied**, with a message saying the model's input was fine and the hook's rewrite wasn't.
+
+So return the *complete*, valid input object, use only the tool's real field names, and test each rewrite once by hand (inferred). The spec notes that enforcement sits behind a remote switch that defaults on.
+
+**Stop hooks also gate tool-requested ends.** When an MCP tool result asks to end the turn in the blockable way (`_meta["claude/endTurnHonorsStopHooks"]`), Stop hooks run first and a blocking Stop hook keeps the turn going [01 R7a] [07 R18a]. A plain `claude/endTurn` still ends the turn directly [07 R18a].
 
 ## 4. Failure modes
 
@@ -93,6 +106,15 @@ Grouped by when they fire [04 §2.7]:
 | Timeout | Output discarded, action proceeds | `timeoutFailsClosed` blocks PreToolUse/UserPromptSubmit [04 R36] |
 
 Fail-closed per hook is new since 2.1.236 [Δ 37]. In a restricted session mode, broken security config (settings or guard hooks that fail to load) blocks tool calls entirely [Δ 36]. Global switches: `disableAllHooks`, `allowManagedHooksOnly`, `allowedHttpHookUrls` [04 R39].
+
+**Cases that now fail closed without any setting** (since 2.1.299) [04 R33a] [04#T15]:
+- **Windows:** PreToolUse and PermissionRequest command hooks with no `shell` set **block** when Git for Windows is missing, instead of being skipped.
+- **Plugin hooks:** when a plugin hook that can block an action can't receive the event or can't answer, the action is refused. If the tool already ran, its result is withheld from the model.
+- Ordinary CLI command hooks keep the table above.
+
+**Managed hooks that fail to load** are the other way round. A managed settings document whose PreToolUse or PermissionRequest hook entry fails to load keeps its other keys, but those hooks **don't run**, and a stderr banner says so [04 R39a]. Admins should watch for that banner.
+
+**Managed denies can end the whole turn.** An org-managed PreToolUse hook that denies with `"continue": false`, or a managed prompt-hook block, ends the turn rather than refusing only the one call [01 R7].
 
 **Rule of thumb:** guard hooks protecting something important get `onFailure: "block"`. Convenience hooks (formatting, notifications) stay fail-open, so a broken formatter never stops your work.
 
@@ -147,7 +169,7 @@ exit 2
   "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/stop-tests.sh" } ] } ] } }
 ```
 
-Keep the test target *fast*. This runs at the end of every turn that changed files.
+Keep the test target *fast*. This runs at the end of every turn that changed files. The harness has its own backstop: the cap trips when consecutive blocks *exceed* `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` (default 8), so the 9th block in a row ends the turn with a warning [01 R6]. Your own cap of 3 keeps you well clear of it.
 
 ### R4. Stop verifier with a prompt-type hook
 
@@ -225,8 +247,13 @@ A hook returning `ask` forces a prompt even when the auto-mode classifier would 
 - **A 600 s default timeout** means a hung `command` hook can freeze the turn for 10 minutes. Always set `timeout` [04 R36].
 - **Invalid regex matchers fail silently.** They never match and only log [04 R31]. Test a matcher once before relying on it.
 - **Parallel hooks see the same original input.** Two hooks that both rewrite `updatedInput` don't chain. Last writer wins [04 R34].
+- **A bad `updatedInput` denies the call** rather than being ignored, and misspelled keys are silently dropped [04 R35a].
+- **UserPromptSubmit runs before skill expansion**, so a blocking hook also stops any shell a slash command would embed. A UserPromptSubmit hook declared in a skill's own frontmatter first fires on the prompt *after* the one that loaded the skill [04 R34a].
+- **Only 12 prompt or agent hooks per event run at once** [04 R34]. Twenty LLM-judged hooks on one event will queue and slow the turn.
+- **Skill-registered hooks have a budget** of 1,024 hooks and 16,384 matcher characters per source per session. A skill over budget loses all its hooks and its `allowed-tools` grants [04 R39b] [07 R15a].
+- **The Stop-hook cap is "more than 8"**: the 9th consecutive block ends the turn [01 R6].
 - **Plain stdout is context only for SessionStart, UserPromptSubmit and Setup** [04 R33]. Elsewhere, use JSON `additionalContext` or exit-2 stderr.
-- **Exit 1 is not a block.** Only exit 2 blocks, unless `onFailure: "block"` is set [04 R33].
+- **Exit 1 is not a block.** Only exit 2 blocks, unless `onFailure: "block"` is set [04 R33]. Plugin guard hooks and Windows guard hooks without Git Bash are the exceptions [04 R33a].
 - **A hook `allow` doesn't skip safety checks, deny or ask rules,** or the auto-mode classifier [04 R24, R35].
 - **Hooks are unsandboxed and run with your privileges** [04 R39]. Review hooks in cloned repos and plugins as you would any script. Admins can use `allowManagedHooksOnly`.
 - **Stop hooks that exit 2 can loop.** Cap them (R3) or use a prompt hook's `impossible` escape (R4) [04 R37].

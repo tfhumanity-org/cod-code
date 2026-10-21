@@ -307,3 +307,53 @@ def test_async_rewake_notifies(ctx):
     assert ctx.notifications.wait(3)
     (msg,) = ctx.notifications.drain()
     assert "lint failed" in msg.text()
+
+
+# ---------------------------------------------------------------- 2.1.302 / 2.1.304 (04 R34 cap, R33b)
+
+
+def test_prompt_and_agent_hooks_capped_at_twelve_concurrent(ctx, monkeypatch):
+    from harnesslab.hooks import runner as R
+    from harnesslab.hooks.types import HookExecResult as HR
+
+    lock = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def fake_prompt(self, spec, event, payload, ctx):
+        with lock:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        time.sleep(0.05)
+        with lock:
+            state["now"] -= 1
+        return HR("ok")
+
+    monkeypatch.setattr(R.HookRunner, "_run_prompt", fake_prompt)
+    specs = [HookSpec("prompt" if i % 2 else "agent", prompt=f"check {i}") for i in range(30)]
+    r = HookRunner({PRE: [HookMatcherGroup(None, specs)]})
+    agg = r.run(PRE, payload(ctx), ctx)
+    assert len(agg.results) == 30
+    assert state["peak"] == R.MAX_CONCURRENT_MODEL_HOOKS == 12
+
+
+def test_command_hooks_are_not_limited_by_the_model_hook_cap(ctx):
+    started = threading.Barrier(14, timeout=5)
+
+    def cb(_p):
+        started.wait()  # would deadlock if only 12 could run at once
+        return None
+
+    specs = [HookSpec("callback", callback=cb) for _ in range(14)]
+    agg = HookRunner({PRE: [HookMatcherGroup(None, specs)]}).run(PRE, payload(ctx), ctx)
+    assert len(agg.results) == 14
+
+
+def test_hook_output_over_one_mib_is_replaced_by_note(ctx, tmp_path):
+    from harnesslab.hooks.runner import HOOK_OUTPUT_CAP_BYTES, cap_hook_output
+
+    assert cap_hook_output("small") == "small"
+    cmd = script(tmp_path, f"sys.stdout.write('x' * {HOOK_OUTPUT_CAP_BYTES + 10})\n")
+    agg = run(ctx, HookEvent.USER_PROMPT_SUBMIT, HookSpec("command", command=cmd))
+    assert len(agg.additional_contexts) == 1
+    note = agg.additional_contexts[0]
+    assert "more than" in note and len(note) < 200

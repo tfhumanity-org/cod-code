@@ -12,6 +12,11 @@ Design choices (spec silent)
   bound ("at least N").
 * An absolute pattern is split into its literal directory prefix (used as the
   search root) and the remaining glob.
+* 03 R36a (since 2.1.301): if the directory walk fails (an ``OSError`` /
+  ``ValueError`` from ``pathlib``, our stand-in for the search program exiting
+  abnormally) before any match was found, the result is a tool error saying the
+  search failed - never "No files found". Matches found before a later failure are
+  returned.
 * Paths matching a ``Read`` deny rule are dropped (simple ``fnmatch`` on the
   absolute and cwd-relative path; full rule semantics are WP3's).
 """
@@ -105,25 +110,29 @@ class GlobTool(Tool):
         found: list[tuple[float, str]] = []
         total = 0
         capped = False
-        for p in Path(base).glob(pattern):
-            if call_ctx.abort.aborted:
-                break
-            if any(part in VCS_DIRS for part in p.parts):
-                continue
-            try:
-                if not p.is_file():
+        try:
+            for p in Path(base).glob(pattern):
+                if call_ctx.abort.aborted:
+                    break
+                if any(part in VCS_DIRS for part in p.parts):
                     continue
-                mtime = p.stat().st_mtime
-            except OSError:
-                continue
-            sp = str(p.absolute())
-            if denied_by(sp, deny, str(ctx.cwd)):
-                continue
-            total += 1
-            found.append((mtime, sp))
-            if total >= COUNT_CAP:
-                capped = True
-                break
+                try:
+                    if not p.is_file():
+                        continue
+                    mtime = p.stat().st_mtime
+                except OSError:
+                    continue
+                sp = str(p.absolute())
+                if denied_by(sp, deny, str(ctx.cwd)):
+                    continue
+                total += 1
+                found.append((mtime, sp))
+                if total >= COUNT_CAP:
+                    capped = True
+                    break
+        except (OSError, ValueError) as e:  # 03 R36a: a failed search is not "no matches"
+            if not found:
+                return ToolOutput(data=f"The file search failed ({type(e).__name__}: {e}); this is not an empty result.", is_error=True)
         if not found:
             return ToolOutput(data="No files found")
         found.sort(key=lambda t: (-t[0], t[1]))

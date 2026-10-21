@@ -2,9 +2,9 @@
 
 Practical advice drawn from how Claude Code works inside. Every tip cites the requirement in [`../spec/`](../spec/INDEX.md) that backs it, so you can check the reasoning instead of trusting folklore.
 
-> Behaviour as of CLI 2.1.295 (October 2026). It changes often; see [how it evolved](../spec/CHANGES-2.1.236-to-2.1.295.md). Advice that follows from the spec without being stated in it is marked *(inferred)*. Unofficial, and not affiliated with Anthropic.
+> Behaviour as of CLI 2.1.304 and desktop app 3.1623.0 (October 2026). It changes often; see how it evolved: [2.1.236 → 2.1.295](../spec/CHANGES-2.1.236-to-2.1.295.md) and [2.1.295 → 2.1.304](../spec/CHANGES-2.1.295-to-2.1.304.md). Advice that follows from the spec without being stated in it is marked *(inferred)*. Unofficial, and not affiliated with Anthropic.
 
-**Citation key:** `[02 R21a]` = spec file 02, requirement R21a · `[04#T9]` = takeaway 9 · `[05 §4.1]` = section · `[Δ16]` = item 16 in the version changelog.
+**Citation key:** `[02 R21a]` = spec file 02, requirement R21a · `[04#T9]` = takeaway 9 · `[05 §4.1]` = section · `[Δ16]` = item 16 in `CHANGES-2.1.236-to-2.1.295.md`. Changes since 2.1.295 are cited by the spec requirement that describes them (requirements carry "since" / "changed in" version tags).
 
 ## Chapters
 
@@ -24,7 +24,7 @@ Practical advice drawn from how Claude Code works inside. Every tip cites the re
 1. **Use path-scoped rules in big repos.** `.claude/rules/*.md` files with `paths:` frontmatter stay out of context until Claude touches a matching file [02 R19].
 2. **Nested `CLAUDE.md` files arrive one turn late.** They load after Claude first touches that subtree. For risky areas, tell Claude to read the area's instructions first [02 R20].
 3. **Oversized instruction files aren't truncated.** They cost you every token. Above 4 MiB they're silently skipped [02 R18].
-4. **`AGENTS.md` loads by default** in any directory without a `CLAUDE.md`. If you keep both, import one from the other [02 R21a].
+4. **`AGENTS.md` (or `.claude/AGENTS.md`) loads by default** in any directory without a `CLAUDE.md`. The `instructionFiles` option picks native-only, either, both, or managed-only. Under the default, keep both by importing one from the other [02 R21a].
 5. **Put durable constraints in your own messages or in CLAUDE.md**, never only in tool output. Summaries keep what users said verbatim, and instruction files are re-stated after compaction [05 R24] [Δ18].
 
 **Permissions & hooks**
@@ -32,15 +32,15 @@ Practical advice drawn from how Claude Code works inside. Every tip cites the re
 6. **Deny beats ask beats allow, whichever file a rule comes from** [04 §2.3]. One deny rule is a real fence.
 7. **Don't write allow rules for read-only commands.** `ls`, `cat`, `git log/diff`, `grep` and similar are already auto-allowed [04 §4.3].
 8. **In auto mode, broad rules like `Bash(python:*)` are suspended** so the safety classifier sees those calls [04 R11]. Don't expect them to unlock autonomy.
-9. **Hooks fail open unless you say otherwise.** Use exit 2 to block, and set `onFailure: "block"` for guards that matter [04 R33].
+9. **Command hooks fail open unless you say otherwise.** Use exit 2 to block, and set `onFailure: "block"` for guards that matter [04 R33]. A hook's `updatedInput` is now validated like model input: unknown keys are dropped and an invalid rewrite denies the call [04 R35a].
 10. **Narrow every hook with `matcher` and `if`** so it only starts when relevant. The default timeout is long (600 s), so set your own [04 R31–R36].
 
 **Context & cost**
 
 11. **Avoid long idle gaps mid-task.** On a subscription the main thread's prompt cache lasts about an hour, and with an API key about 5 minutes. After it expires you pay full price to re-send everything [01 R44].
-12. **Editing CLAUDE.md mid-session is cheap now.** Changes arrive as change-only updates instead of rewriting the cached prefix [Δ16].
-13. **Auto-compaction fires at about 83% of a 200k window.** Afterwards Claude gets back a summary, up to 5 recent files, the skills it used and your plan, and must re-read anything else [05 §4.1, §4.5].
-14. **Use side chats for quick questions.** They fork the conversation without adding to the transcript [05 R44].
+12. **Expect to come back to a summary.** Idle compaction is now rolled out by default: big sessions on a 1-hour cache are summarised while the cache is still warm. `idleCompaction: false` opts out; `true` does nothing [05 R30].
+13. **Auto-compaction fires at about 83% of a 200k window.** Afterwards Claude gets back a summary, up to 5 recent files, the skills it used, your plan and a list of tools already used, and must re-read anything else [05 §4.1, §4.5, R19]. Move the point per model with `/autocompact` [05 R5b].
+14. **Forks reuse your cached context, and they're on by default everywhere**, including `claude -p`, the SDK, desktop and VS Code. Use `/btw` side chats for quick questions that shouldn't touch the transcript. Set `CLAUDE_CODE_FORK_SUBAGENT=0` if a pipeline must not fork [06 R26] [05 R44].
 
 **Tools & work style**
 

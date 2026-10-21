@@ -492,18 +492,24 @@ def skill_listing_producer(ctx: SessionContext, info: TurnInfo) -> list[Attachme
     Integration design choice: the budgeted text is built by WP5's
     ``extensions.skills.skill_listing``; the window comes from
     ``ctx.extra["context_window"]`` (default 200k). Only listed when a Skill tool
-    is in the pool."""
+    is in the pool. Also drains the skill hook-budget notice (04 R39b / 07 R15a)
+    left by ``extensions.skills.SkillHookBudget`` in ``ctx.extra["skill_hook_budget"]``."""
+    from harnesslab.extensions.skills import listing_budget, skill_hooks_notice, skill_listing
+
+    out: list[Attachment] = []
+    budget = ctx.extra.get("skill_hook_budget")
+    if budget is not None and (notice := skill_hooks_notice(budget)) is not None:
+        out.append(notice)
     if not ctx.skills or not any(getattr(t, "name", "") == "Skill" for t in ctx.tools):
-        return []
-    from harnesslab.extensions.skills import listing_budget, skill_listing
+        return out
 
     raw = ctx.env.get("SLASH_COMMAND_TOOL_CHAR_BUDGET")
     window = int(ctx.extra.get("context_window") or 200_000)
     text = skill_listing(list(ctx.skills), budget=listing_budget(window, int(raw) if raw and raw.isdigit() else None))
     prev = attachments_since_boundary(info.items, "skill_listing")
     if prev and prev[-1].payload.get("text") == text:
-        return []
-    return [Attachment("skill_listing", {"text": text})]
+        return out
+    return [*out, Attachment("skill_listing", {"text": text})]
 
 
 def critical_reminder_producer(ctx: SessionContext, info: TurnInfo) -> list[Attachment]:

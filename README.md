@@ -24,8 +24,8 @@ A taste, from [the top 20](guide/README.md#the-top-20):
 
 ## Also in this repo
 
-- **[`spec/`](spec/INDEX.md):** clean-room functional specs of Claude Code (CLI 2.1.295) and the desktop app's Code tab. They cover behaviour, constants and pseudocode for the agent loop, caching, tools, permissions, compaction, multi-agent, MCP/skills, host protocol and computer use, with no original code or prompt text ([how](CLEANROOM.md)).
-- **[`cleanroom/`](cleanroom/README.md):** `harnesslab`, a readable, runnable Python reimplementation (~33k lines, 787 offline tests) built *only* from `spec/`.
+- **[`spec/`](spec/INDEX.md):** clean-room functional specs of Claude Code (CLI 2.1.304) and the desktop app's Code tab. They cover behaviour, constants and pseudocode for the agent loop, caching, tools, permissions, compaction, multi-agent, MCP/skills, host protocol and computer use, with no original code or prompt text ([how](CLEANROOM.md)).
+- **[`cleanroom/`](cleanroom/README.md):** `harnesslab`, a readable, runnable Python reimplementation (~35k lines, 855 offline tests) built *only* from `spec/`.
 - **[`audit/`](audit/PLAYBOOK.md):** a copy-paste prompt (below) that has your coding agent audit *your own* agent harness against the spec and ship improvements.
 - **[`tools/extract/`](tools/extract/README.md) + [`EXPLORE.md`](EXPLORE.md):** unpack *your own installed copy* to dig further. Nothing proprietary is hosted here.
 
@@ -33,11 +33,13 @@ A taste, from [the top 20](guide/README.md#the-top-20):
 
 [`spec/CHANGES-2.1.236-to-2.1.295.md`](spec/CHANGES-2.1.236-to-2.1.295.md) compares two builds 59 releases apart and describes 56 behaviour changes, each with the design lesson behind it. Across those builds the public surface barely moved. The work went into reliability (sleep-aware watchdogs, a declarative policy for streams that fail part-way), cache economics (compaction timed to cache expiry, change-only context updates), depth of safety checks and multi-agent hygiene.
 
+[`spec/CHANGES-2.1.295-to-2.1.304.md`](spec/CHANGES-2.1.295-to-2.1.304.md) covers the next revision: CLI 2.1.304 and desktop 3.1623.0, 66 changes. The CLI moved towards failing closed (guards that can't run now deny, hook rewrites are validated like model input) and towards quarantining one bad input instead of failing the whole conversation. The desktop app became a multi-surface host whose browser pane, terminal, simulator and most of its GUI are model-callable, with destructive actions always carded.
+
 ## Poke through the clean-room harness
 
 ```bash
 cd cleanroom
-uv run --with pytest pytest -q              # 787 tests, offline, ~7 s
+uv run --with pytest pytest -q              # 855 tests, offline, ~10 s
 uv run python -m harnesslab.cli             # demo REPL against a scripted model
 uv run python examples/permission_playground.py
 ```

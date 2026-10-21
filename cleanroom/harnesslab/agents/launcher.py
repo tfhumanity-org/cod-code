@@ -35,6 +35,12 @@ Seams to other work packages (all optional, read from ``SessionContext.extra``)
   AgentInput} | None`` - the plugin spawn hook of R8.
 * ``extra["is_teammate"]``, ``extra["coordinator"]``,
   ``extra["large_orchestration"]``: role switches used by §4.1.
+* Forks (06 R26, 2.1.302/2.1.304): ``forks_enabled`` - on by default;
+  ``CLAUDE_CODE_FORK_SUBAGENT=0`` turns them off, a host sets
+  ``extra["forks_disabled"]`` (e.g. an MCP-serve host), and the server switch for
+  non-interactive sessions is ``extra["forks_off_noninteractive"]`` (default off).
+  Forks force *all* agents async only when enabled explicitly through the env var
+  or when the session is interactive.
 
 Deferred (documented gaps)
 --------------------------
@@ -74,7 +80,7 @@ from harnesslab.agents.definitions import (
     resolve_type,
     tool_base_name,
 )
-from harnesslab.config import env_int, env_truthy
+from harnesslab.config import env_falsy, env_int, env_truthy
 from harnesslab.loop.state import QueryParams
 from harnesslab.model.base import APIError
 from harnesslab.permissions.types import PermissionMode
@@ -170,6 +176,25 @@ class AgentAsyncLaunched:
     notes: list[str] = field(default_factory=list)
 
 
+# ------------------------------------------------------------------ fork gating (06 R26)
+
+
+def forks_enabled(ctx: SessionContext) -> bool:
+    """06 R26 (since 2.1.302): forks are on by default on every surface;
+    ``CLAUDE_CODE_FORK_SUBAGENT=0`` turns them off; a host may disable them; a
+    server switch may turn them off for non-interactive sessions (default: not)."""
+    if env_falsy(ctx.env, "CLAUDE_CODE_FORK_SUBAGENT") or ctx.extra.get("forks_disabled"):
+        return False
+    return not (not ctx.is_interactive and ctx.extra.get("forks_off_noninteractive"))
+
+
+def forks_force_async(ctx: SessionContext) -> bool:
+    """06 R26 (2.1.304): forks force every agent async only when they were enabled
+    through ``CLAUDE_CODE_FORK_SUBAGENT`` or the session is interactive; a headless
+    session gets forks without losing foreground agents (06#T13)."""
+    return forks_enabled(ctx) and (env_truthy(ctx.env, "CLAUDE_CODE_FORK_SUBAGENT") or ctx.is_interactive)
+
+
 # ------------------------------------------------------------------ tool filtering (§4.2)
 
 
@@ -177,19 +202,24 @@ def tool_matches(tool: Tool, pattern: str) -> bool:
     """Does ``tool`` match one frontmatter entry?
 
     ``*`` matches everything; ``mcp__srv`` and ``mcp__srv__*`` match a whole MCP
-    server; ``Agent(a,b)`` / ``Bash(git *)`` match by their base tool name; any
-    other entry matches the tool's name or one of its aliases.
+    server, where ``srv`` must equal the server's *whole* normalized name - never a
+    prefix, so ``mcp__a`` does not cover ``a__b`` or ``a_`` (06 R17a, since 2.1.299);
+    ``Agent(a,b)`` / ``Bash(git *)`` match by their base tool name; any other entry
+    matches the tool's name or one of its aliases.
     """
     p = pattern.strip()
     if p == "*":
         return True
     name = tool.name
     if p.startswith("mcp__"):
-        if p.endswith("__*"):
-            return name.startswith(p[:-1])
-        if p.count("__") == 1:  # mcp__server
-            return name == p or name.startswith(p + "__")
-        return name == p
+        from harnesslab.permissions.rules import tool_mcp_server
+
+        if name == p:
+            return True
+        server = tool_mcp_server(tool) if name.startswith("mcp__") else None
+        if server is None:
+            return False
+        return p in (f"mcp__{server}", f"mcp__{server}__*")
     base = tool_base_name(p)
     return name == base or base in getattr(tool, "aliases", ())
 
@@ -496,7 +526,7 @@ class SubagentLauncher:
 
         is_fork = inp.subagent_type == "fork"
         if is_fork:
-            if not env_truthy(env, "CLAUDE_CODE_FORK_SUBAGENT"):
+            if not forks_enabled(ctx):
                 raise LaunchRefused("Forking is not enabled in this session. Use a named agent type such as general-purpose.")
             agent = FORK_DEFINITION
         else:
@@ -520,7 +550,7 @@ class SubagentLauncher:
         if isolation == "worktree":
             raise LaunchRefused("Worktree isolation is not available in this harness. Run the agent without isolation.")
 
-        forced_async = env_truthy(env, "CLAUDE_CODE_FORK_SUBAGENT") or bool(ctx.extra.get("coordinator") and not is_teammate)
+        forced_async = forks_force_async(ctx) or bool(ctx.extra.get("coordinator") and not is_teammate)
         default_async = forced_async or (ctx.is_main_agent and not is_teammate and inp.run_in_background is not False)
         run_async = (inp.run_in_background is True or agent.background or default_async) and not env_truthy(env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")
         if ctx.tasks is None or ctx.notifications is None:
@@ -729,19 +759,21 @@ class SubagentLauncher:
         # name the continuation handle too: the task id is a registry id, but
         # SendMessage takes the agent id (integration fix, 06#T2)
         handle = f" (agent id {record.agent_id})" if record.agent_id else ""
+        # Queue the notification *before* marking the task finished: whoever waits for
+        # "no running tasks" must then find the result in the queue (no lost wake-up).
         if error is not None:
-            tasks.finish(task.id, "failed", error=str(error))
             if queue is not None:
                 queue.notify(task.id, "failed", f'Agent "{label}"{handle} failed', str(error))
+            tasks.finish(task.id, "failed", error=str(error))
             return
         assert result is not None
-        tasks.finish(task.id, "completed", result=result)
         summary = f'Agent "{label}"{handle} completed'
         if result.stopped_at_turn_limit:
             summary = f'Agent "{label}"{handle} stopped at its turn limit; the result is partial and the agent can be continued with SendMessage'
         if queue is not None:
             usage = {"total_tokens": result.total_tokens, "tool_uses": result.tool_uses, "duration_ms": result.duration_ms}
             queue.notify(task.id, "completed", summary, result.content, usage)
+        tasks.finish(task.id, "completed", result=result)
 
     def _execute(self, record: _AgentRecord) -> AgentCompleted:
         """Run the child's query loop to the end and build the hand-back (06 R19, R21)."""

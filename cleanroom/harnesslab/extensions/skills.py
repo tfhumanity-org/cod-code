@@ -25,6 +25,13 @@ Design choices (spec silent)
 * R15: a plugin skill with ``PreToolUse`` / ``PermissionRequest`` keys at the top
   level of its frontmatter is loaded stripped of every hook and every tool grant.
 * ``description`` falls back to the first non-empty body line.
+* 04 R39b / 07 R15a / §4.4a skill hook budget: ``SkillHookBudget`` tracks, per skill
+  source, the hooks (<= 1024) and matcher characters (<= 16,384) admitted this
+  session. ``discover_skills(..., budget=...)`` strips a skill that would overflow of
+  *all* its hooks *and* its ``allowed-tools`` grants (all or nothing, 04#T16) and
+  records its name in ``budget.rejected``; ``skill_hooks_notice`` turns those names
+  into an attachment asking the model to warn the user. Hook *activation* itself is
+  still deferred (below), but the grants the budget removes are real.
 
 Deferred (documented gaps)
 --------------------------
@@ -51,6 +58,8 @@ DESCRIPTION_CAP = 1536
 LISTING_FRACTION = 0.01
 SUGGEST_MAX_DISTANCE = 2
 SECURITY_SENSITIVE_TOP_LEVEL = ("PreToolUse", "PermissionRequest")
+SKILL_HOOK_CAP = 1024  # hooks per skill source per session (04 R39b, 07 R15a)
+SKILL_HOOK_MATCHER_CHAR_CAP = 16_384  # matcher characters per skill source per session
 
 
 @dataclass
@@ -81,6 +90,67 @@ class Command:
     hooks: dict[str, Any] = field(default_factory=dict)
     last_used: float = 0.0
     has_files: bool = False
+
+
+def count_skill_hooks(hooks: dict[str, Any]) -> tuple[int, int]:
+    """``(hook count, matcher characters)`` of a skill's ``hooks`` frontmatter
+    (``{Event: [{matcher?, hooks: [...]}, ...]}``, the settings shape)."""
+    n = chars = 0
+    for groups in (hooks or {}).values():
+        for g in groups if isinstance(groups, list) else []:
+            if not isinstance(g, dict):
+                continue
+            m = g.get("matcher")
+            chars += len(m) if isinstance(m, str) else 0
+            n += len([h for h in g.get("hooks", []) or [] if isinstance(h, dict)])
+    return n, chars
+
+
+@dataclass
+class SkillHookBudget:
+    """07 §4.4a: per-source, per-session hook budget; all-or-nothing per skill."""
+
+    hook_cap: int = SKILL_HOOK_CAP
+    matcher_char_cap: int = SKILL_HOOK_MATCHER_CHAR_CAP
+    used: dict[str, list[int]] = field(default_factory=dict)  # source -> [hooks, chars]
+    rejected: list[str] = field(default_factory=list)  # skill names not yet announced
+
+    def admit(self, cmd: Command) -> bool:
+        """Charge ``cmd``'s hooks to its source; on overflow strip its hooks *and*
+        its tool grants and remember it for the notice (04 R39b)."""
+        n, chars = count_skill_hooks(cmd.hooks)
+        if n == 0 and chars == 0:
+            return True
+        key = cmd.plugin or cmd.source
+        used = self.used.setdefault(key, [0, 0])
+        if used[0] + n > self.hook_cap or used[1] + chars > self.matcher_char_cap:
+            cmd.hooks, cmd.allowed_tools = {}, []
+            self.rejected.append(cmd.name)
+            return False
+        used[0] += n
+        used[1] += chars
+        return True
+
+
+def skill_hooks_notice(budget: SkillHookBudget) -> Attachment | None:
+    """Drain ``budget.rejected`` into one ``skill_hooks_not_registered`` attachment."""
+    if not budget.rejected:
+        return None
+    names, budget.rejected = list(budget.rejected), []
+    return Attachment("skill_hooks_not_registered", {"names": names})
+
+
+def _render_hooks_notice(payload: dict[str, Any]) -> str:
+    names = ", ".join(payload.get("names", []))
+    return (
+        f"Tell the user: the hooks of skill(s) {names} were NOT registered, because together with other "
+        f"skills from the same source they exceed the limit of {SKILL_HOOK_CAP} hooks or "
+        f"{SKILL_HOOK_MATCHER_CHAR_CAP} matcher characters per session. Nothing is checking the tool calls "
+        "those hooks were meant to guard, so the skills' tool permissions were withheld as well."
+    )
+
+
+ATTACHMENT_RENDERERS.setdefault("skill_hooks_not_registered", _render_hooks_notice)
 
 
 class SkillResolutionError(LookupError):
@@ -171,8 +241,11 @@ def _candidate_files(root: Path) -> list[Path]:
     return files
 
 
-def discover_skills(roots: list[tuple[Path, str]], *, plugin_roots: dict[str, Path] | None = None) -> list[Command]:
-    """Load every root in order; dedupe by real path, then by name (first wins) (R1-R3)."""
+def discover_skills(
+    roots: list[tuple[Path, str]], *, plugin_roots: dict[str, Path] | None = None, budget: SkillHookBudget | None = None
+) -> list[Command]:
+    """Load every root in order; dedupe by real path, then by name (first wins) (R1-R3).
+    With ``budget``, each skill's hooks are charged against it (04 R39b)."""
     seen_paths: set[str] = set()
     seen_names: set[str] = set()
     out: list[Command] = []
@@ -189,6 +262,8 @@ def discover_skills(roots: list[tuple[Path, str]], *, plugin_roots: dict[str, Pa
             if cmd is None or cmd.name in seen_names:
                 continue
             seen_names.add(cmd.name)
+            if budget is not None:
+                budget.admit(cmd)
             out.append(cmd)
     return out
 
@@ -218,7 +293,7 @@ def session_skill_roots(cwd: Path, config_dir: Path, additional_dirs: list[Path]
     return roots
 
 
-def discover_near(touched: list[str], known: list[Command], cwd: Path) -> list[Command]:
+def discover_near(touched: list[str], known: list[Command], cwd: Path, *, budget: SkillHookBudget | None = None) -> list[Command]:
     """Dynamic discovery (R4): walk up from each touched file (inside ``cwd``) looking
     for ``.claude/skills`` and return skills not already ``known``."""
     cwd = Path(cwd).resolve()
@@ -233,7 +308,7 @@ def discover_near(touched: list[str], known: list[Command], cwd: Path) -> list[C
                 roots.append(cand)
             cur = cur.parent
     found = []
-    for c in discover_skills([(r, "project") for r in roots]):
+    for c in discover_skills([(r, "project") for r in roots], budget=budget):
         if c.path and os.path.realpath(c.path) in known_paths or c.name in known_names:
             continue
         found.append(c)

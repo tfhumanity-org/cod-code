@@ -1,6 +1,8 @@
 # 08 — GUI host layer for a coding agent (functional specification)
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
+>
+> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section.
 
 ---
 
@@ -88,6 +90,8 @@ PermissionRequest {
 Decision = "deny" | "once" | "always" | "scheduled"
 ```
 
+*(changed in desktop 3.x)* The record is now a superset. Additional information carried (field names are the implementer's): the requesting subagent's id; whether the ask arrived outside a running turn; whether consent was already stamped on the input; an app-supplied reason; a marker for connector asks; the context-window token count at ask time; and the request timestamp. `suggestions` MUST be suppressed when `defaultToNo` or `suppressAlwaysAllowRule` is set, and `scheduledRunApprovalDays` is sent only when suggestions remain. Confidence: observed.
+
 ### 2.5 Turn-server tool schemas (user-visible MCP tools)
 
 `update_plan` — exactly one of three shapes:
@@ -96,12 +100,15 @@ Decision = "deny" | "once" | "always" | "scheduled"
 - `{done: [n…], start: m}`
 
 `wrap_up`:
-- `recap` (soft ≤300 chars, hard cap 1200), `ask` (≤180), `blocked` (bool),
+- `recap` (soft ≤300 chars, about 40 words; hard cap 1200), `ask` (≤100; changed in desktop 3.x, was ≤180), `blocked` (bool),
 - `actions` (≤2): either `{action: <app action>}` or `{label (≤24 chars, ≤4 words), message (≤300)}`.
 - App action enum: `commit, create_pr, merge, fix_ci, address_comments, resolve_conflicts, verify, archive`.
 - Legacy field names are accepted with a migration warning.
+- *(changed in desktop 3.x)* When the session's PR has auto-fix enabled, the action buttons MUST NOT offer to watch the PR, fix CI, resolve conflicts or address comments. Tag-like markup that leaks into the recap or ask text is stripped.
 
 Both tools are always loaded (not deferred), annotated read-only, and enabled only for host coding sessions with the task-list box on. Confidence: observed.
+
+*(changed in desktop 3.x)* The whole turn server is still behind a non-default remote gate. When off, its tools tell the model to write the content as plain text instead. It was not present in the reference session, so §2.5 and §3.7 describe shipped-but-gated behaviour. Confidence: observed (code); launch status not confirmed.
 
 ### 2.6 Session-lifecycle tools (user-visible MCP tools, `ccd_session` family)
 
@@ -110,6 +117,8 @@ Both tools are always loaded (not deferred), annotated read-only, and enabled on
 - `start_session`: `initiation ∈ {offer, user_asked, own_initiative}`, `context ∈ {fork, fresh}`; `fresh` requires a `background` string of ≥80 chars. Unaccepted proposals expire after one week.
 
 Other host tool families exposed to the model: view/pane (`ccd_view`), window/split (`ccd_window`), PR (`ccd_pr`), host utilities (`ccd_host`, including `sync_with_base_branch`), settings (`ccd_settings`), sidebar, connectors, directory.
+
+*(changed in desktop 3.x)* `start_session`, `hand_off_to_session` and `list_start_targets` are behind the same gate as the turn server and were not live in the reference session; treat them, and the wake-ups that depend on them (§3.9), as gated. The ungated, live members of this family are `spawn_task`, `dismiss_task`, `mark_chapter`, `move_to_cloud` and `read_widget_context`. The full roster of the other families is in §2.9. Confidence: observed.
 
 ### 2.7 Worktree pool record
 
@@ -127,6 +136,22 @@ PrWatch { prRef, sessionId, headSha, deliveredKeys: set("<headSha>:<checkName>")
           lastConflictReminderAt, episode?: {startedHead, openedAt} }
 ```
 Delivered sets are persisted so restarts never re-notify.
+
+### 2.9 Host tool roster (changed in desktop 3.x)
+
+Every tool below was present in the bundle and live in the reference session. Confidence: observed.
+
+| Server | Tools | Notes |
+|---|---|---|
+| `ccd_session_mgmt` (20) | listing and reading: `list_sessions`, `get_session`, `search_session_transcripts`, `list_events`; lifecycle: `archive_session`, `unarchive_session`, `delete_session`, `send_message`, `stop_session`, `clear_session`, `detach_session`; per-session settings: `set_session_title`, `set_session_model`, `set_session_effort`, `set_session_fast_mode`, `set_session_output_style`, `set_session_permission_mode`, `set_remote_control`; other: `get_usage`, `export_transcript` | `get_usage` reports plan limits (5-hour, weekly, per-model, extra usage) and per-session context fill. `export_transcript` writes a zip to the Downloads folder. Delete and permission-mode changes always need a card. |
+| `ccd_sidebar` (13) | `list_groups`, `create_group`, `rename_group`, `delete_group`, `move_sessions`, `set_pinned`, `set_unread`, `mark_completed`, `set_view`, `list_sections`, `create_section`, `rename_section`, `delete_section` | `move_sessions` takes ≤100 ids. `set_view` sets sidebar grouping and filter. Built-in sections: Pinned, Routines, Sessions. |
+| `ccd_view` (4) | `show_pane`, `close_pane`, `get_layout`, `set_transcript_view` | Pane kinds: diff (with a scope), file (path and line), terminal, pr, tasks, plan, preview. Transcript view: normal, thinking or verbose, for this session or side sessions it started. |
+| `ccd_window` (4) | `open_session_in`, `close_split`, `set_sidebar_collapsed`, `get_window_layout` | split view |
+| `ccd_host` (7) | `sync_with_base_branch`, `get_storage_usage`, `clean_up_worktrees`, `discard_kept_worktree`, `open_in_editor`, `reveal_path`, `request_keep_awake` | see R12.4, R12.5 |
+| `ccd_pr` (5) | `get_status`, `set_monitor`, `set_auto_merge`, `bind_pr`, `unbind_pr` | see R12.3 |
+| `ccd_settings` (2) | `get_settings`, `set_setting` | see R12.1 |
+| `ccd_connectors` (3) | `session_connectors_status`, `set_session_connector_enabled`, `reconnect_session_connector` | enabling or disabling a connector for a session also becomes the default for new sessions |
+| `ccd_directory` (2) | `request_directory`, `change_directory` | a branch-proposal tool exists in the bundle but is gated; not covered |
 
 ---
 
@@ -173,7 +198,7 @@ Required fragment contents (paraphrased purpose; wording is the implementer's):
 - **R3.4 Card enrichment.** Before asking, the broker MUST canonicalise and pre-validate the input (resolve paths, check terminal commands, build plan previews for settings / move-to-cloud / sidebar / deletions) and MUST mint single-use consent nonces that the serving tool verifies. If the state the card described no longer holds at execution, the tool MUST change nothing and tell the model to call again. Confidence: observed.
 - **R3.5 Fast path.** If rules accumulated in this session allow the tool, and mode ≠ plan, tool isn't force-ask and not a cloud run, allow with classification "user permanent". A second cache keyed by (tool, decision reason, input key) MAY short-circuit repeated asks.
 - **R3.6 Scheduled runs.** Tools approved for a routine auto-approve on later runs. When nobody has opened an unattended run, deny with a message telling the model a human approval is needed and to proceed without it.
-- **R3.7 Asking.** Emit a `PermissionRequest`, park a pending promise, and start timers: stall telemetry at 300 s, re-notify the user at 30 min, a session-updated pulse at ~10 s. Abort signal resolves to deny.
+- **R3.7 Asking.** Emit a `PermissionRequest`, park a pending promise, and start timers: stall telemetry at 300 s, re-notify the user at 30 min, a session-updated pulse at ~10 s. Abort signal resolves to deny. *(changed in desktop 3.x)* The pulse is skipped for asks from subagents and for some tool classes. Confidence: observed.
 - **R3.8 Responses.** `deny` with user feedback returns that text to the model without interrupting; plain `deny` interrupts with a short "user rejected <tool> <summary>" message; `once` on plan-exit applies the target mode; `always` persists the updates and records them for the session. Requests marked `onlyOnCard` MUST ignore approvals from other surfaces.
 - **R3.9** Denial MUST discard any minted consents.
 
@@ -208,20 +233,27 @@ Required fragment contents (paraphrased purpose; wording is the implementer's):
 ### 3.7 Turn server
 
 - **R7.1** `update_plan` with `items` but no `scope` MUST fail with a teaching error telling the model to resend the same items with scope. Each successful result MUST list the app actions currently available.
-- **R7.2** `wrap_up` MUST refuse unavailable app actions with an explanation; MUST drop custom labels/messages that contain `@`, start with `/` or `!`, or contain invisible Unicode (a button click must not trigger mentions or commands). Its result MUST tell the model the closing message should add only what the recap lacks, ≈120 words max. The recap's first sentence becomes the sidebar status line.
+- **R7.2** `wrap_up` MUST refuse unavailable app actions with an explanation; MUST drop custom labels/messages that contain `@`, start with `/` or `!`, or contain invisible Unicode (a button click must not trigger mentions or commands). Its result MUST tell the model the closing message should add only what the recap lacks, ≈120 words max. The recap's first sentence becomes the sidebar status line. *(changed in desktop 3.x)* `ask` is capped at 100 chars; PR-babysitting actions are withheld while auto-fix is on; leaked tag-like markup is stripped (§2.5).
+- **R7.3 (changed in desktop 3.x)** The turn server (R7.1–R7.2) is gated off by default; when off, its tools answer that they are unavailable and the model should write the content as text. Confidence: observed.
 
 ### 3.8 Worktrees
 
 - **R8.1 Lazy worktree.** Session starts in the user's checkout; the prompt says edits require entering a worktree first and that this is enforced. On the engine's worktree-create hook the host provides a tree: prepared → pooled → freshly created. After a process restart the model is told it had moved into a given worktree earlier.
-- **R8.2 Pool.** Worktrees of archived sessions are parked with a fingerprint and re-leased to new sessions of the same repo only if the fingerprint still matches. Reap beyond a per-repo-group maximum or after a configured age. Eligible for reaping only if unleased (or session archived), not pinned, not running, not remote, older than 5 min. ≤2 concurrent destructive ops, 1 h slot watchdog, sweep every 30 min.
-- **R8.3** New trees MUST receive overlays listed in `.worktreeinclude` plus `CLAUDE.md`, `.mcp.json`, `.claude/settings*.json`.
+- **R8.2 Pool.** Worktrees of archived sessions are parked with a fingerprint and re-leased to new sessions of the same repo only if the fingerprint still matches. Reap beyond a per-repo-group maximum or after a configured age. Eligible for reaping only if unleased (or session archived), not pinned, not running, not remote, older than 5 min. ≤2 concurrent destructive ops, 1 h slot watchdog, sweep every 30 min. *(changed in desktop 3.x)* Defaults are now known: at most 3 warm worktrees per repo group, reaped after 24 h. The pool itself is still behind a default-off gate, so its launch status is unconfirmed. Confidence: observed (defaults); gated.
+- **R8.3** New trees MUST receive overlays listed in `.worktreeinclude` plus `CLAUDE.md`, `.mcp.json`, `.claude/settings*.json`. *(changed in desktop 3.x)* The overlay now copies:
+  - all untracked contents of `.claude/` except its `worktrees/` subfolder (broadened from settings files only);
+  - the gitignored root files `CLAUDE.md`, `CLAUDE.local.md` (new) and `.mcp.json`, when `.worktreeinclude` patterns match them.
+
+  `.worktreeinclude` is capped at 256 patterns, each ≤1024 bytes and ≤32 path segments; excess patterns MUST be dropped with a log entry. When a worktree is relocated, `.claude/` and `.worktreeinclude` files are copied fresh. Confidence: observed (caps); inferred (exact matching rules for the root files).
 - **R8.4** Base sync runs on the host, outside the agent sandbox, so protected paths can be merged.
+- **R8.5 Archive keeps dirty worktrees (changed in desktop 3.x).** Archiving a session removes its worktree by default. If the worktree has uncommitted changes it MUST be kept instead; kept worktrees appear in storage usage and can be deleted with `discard_kept_worktree`. Unarchiving re-acquires a worktree. Confidence: observed.
+- **R8.6 Recycled worktree recovery (changed in desktop 3.x).** If a session's worktree was recycled, the host moves the session to a fresh worktree on the same branch and tells the model that old absolute paths no longer exist. Confidence: observed.
 
 ### 3.9 Side sessions and wake-ups
 
 - **R9.1** When a child ends a turn, its last result is queued on the parent as a note (≤32 notes).
 - **R9.2** When **all** children and the parent are idle, and the parent has no pending permission, dialog or queued input, the host MUST send one auto-continuation in an envelope telling the model the started sessions finished, to report the outcome in 1–2 lines with PR links, and not to start new work unprompted.
-- **R9.3** At most 10 such wakes since the last human message; further wakes are held.
+- **R9.3** At most 10 such wakes since the last human message; further wakes are held. *(changed in desktop 3.x)* Wakes are also held when the user stopped the session (until they send again) or when the last turn was cut short. Because child sessions now come from gated tools (§2.6), R9.1–R9.3 apply only where those tools are available. Confidence: observed.
 - **R9.4** `move_to_cloud` pushes the branch, creates a cloud session seeded with a conversation summary plus the model's summary, archives the local session at turn end; refuses with uncommitted changes; card in default mode, classifier in auto mode; unavailable unattended.
 
 ### 3.10 CI auto-fix poller
@@ -238,10 +270,28 @@ Required fragment contents (paraphrased purpose; wording is the implementer's):
 
 - **R11.1 Titles** come from a small fast model (first 4000 chars of description, ≤200 output tokens, a system prompt asking only for tagged fields). Try a direct API call first; fall back to spawning the engine; after 3 failures disable the direct path for 5 min. Branch names MUST match `^claude/[a-z0-9]+(-[a-z0-9]+)*$`.
 - **R11.2 File index** for @-mentions per §4.6.
-- **R11.3 Transcript search** streams JSONL line by line (4 files concurrently), requires every term to regex-match the raw line before parsing, snippet 20 chars before / 80 after, results by recency; no index.
+- **R11.3 Transcript search** streams JSONL line by line (4 files concurrently), requires every term to regex-match the raw line before parsing, snippet 20 chars before / 80 after, results by recency; no index. *(changed in desktop 3.x)* Files larger than about 50 MB are skipped. Confidence: observed.
 - **R11.4 Usage statistics** scan engine transcripts (seeded from the engine's stats cache) off the main thread, cached 60 s; outputs totals, active days, peak hour, streaks, daily activity, daily per-model tokens.
 - **R11.5 Asides.** When the user types mid-turn, a built-in plugin answers immediately using the engine's side-question facility with a snapshot of the turn so far (user text, assistant text, one-line tool summaries, middle truncated). The aside is stored per engine session for the plugin hook; the main agent is told it "said" this and can correct via a reply tool.
 - **R11.6 Remote control.** Sessions started from a remote client never run in bypass mode; a session currently serving a client cannot be cleared or rewound. Error categories: sign-in, update, retry, org policy, needs subscription, network, process stopped.
+
+### 3.12 Host controls: settings, PRs, storage, keep-awake, archive (changed in desktop 3.x)
+
+All requirements in this section are new in desktop 3.x.
+
+- **R12.1 Settings from chat.** `set_setting` MUST change exactly one key per call, behind a card that previews current → new value and a consent nonce (R3.4), and MUST be refused in unattended runs. Settings that govern safety MUST NOT be settable this way; that covers the permission mode, the sandbox, computer use, browser tooling and the lists of allowed sites and trusted hosts. Settable preferences include: auto-archive on PR close (`auto_archive_on_pr_close`, default off), auto-archive after N inactive days (`auto_archive_inactive_days`, default 0 = off), branch prefix (default `claude`), notifications, keep-awake while working (`keep_awake_while_working`, default on), keep-awake on battery (`keep_awake_on_battery`, default on), prompt suggestions (default on), the Remote Control default (unset by default) and the default output style. Confidence: observed.
+- **R12.2 Auto-archive (opt-in).** When enabled by R12.1, the host archives a session when its PR merges or closes, or after the configured number of inactive days. Archive MUST be held, and re-checked each sweep, while any of these holds: a turn is running; the session is pinned; live background work would be lost (a hold caused only by background tasks is released after a grace period); side sessions are still live; the session is on screen; its last turn was waiting on the user less than a day ago; or the user restored it from the archive. Confidence: observed.
+- **R12.3 PR controls.**
+  - `get_status` serves PR state from the app's cache; its description steers the model to call it after creating a PR instead of polling CI checks itself.
+  - `set_monitor` toggles auto-fix (which also covers addressing review comments) and auto-archive on close.
+  - `set_auto_merge` works only for github.com, takes a merge method (squash by default, merge or rebase) that is ignored under a merge queue, and is carded. Disabling it also leaves the merge queue.
+  - `bind_pr` attaches a PR the PR bar missed (fork, enterprise host, opened elsewhere); `unbind_pr` reverses it or restores a dismissed PR.
+
+  Confidence: observed.
+- **R12.4 Storage and worktree cleanup.** `get_storage_usage` mirrors the Settings storage page: worktrees (in use / idle / kept), history, records, scratch, installed engine versions, caches and free disk; results are cached for 1 min. `clean_up_worktrees` removes worktrees of sessions inactive for 30, 60 or 90 days after one card; any form that discards uncommitted changes or deletes sessions MUST always be carded. `discard_kept_worktree` (R8.5) is carded in every mode. `open_in_editor` uses the preferred-editor setting; `reveal_path` shows a path in the OS file manager. Confidence: observed.
+- **R12.5 Keep-awake.** Each running turn keeps the machine awake by default (subject to the battery setting). `request_keep_awake` extends this until turn end or until the session is idle, e.g. for waits on CI or builds; in default permission mode one approval per session covers later requests. Confidence: observed.
+- **R12.6 Session management guards.** Session deletion and permission-mode changes made through tools MUST always raise a card, even where other tools would be auto-allowed (treated like force-ask). Confidence: observed.
+- **R12.7 CI monitor additions.** The poller (§3.10) is now merge-queue aware (a "queued" state; the queue's method overrides the requested merge method). PRs inherited by forked sessions MUST NOT be auto-fixed. Auto-fix covers GitHub only. The wake text forbids handing the work to a PR-babysitting skill. Auto-merge and auto-archive switches appear in the PR popover. Confidence: observed.
 
 ---
 
@@ -426,7 +476,7 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 | Spare TTL / boot timeout / claim timeout | 10 min / 30 s / 30 s |
 | Spare failure budget | 3 per 10 min |
 | `update_plan` items / words per item | 1–12 / ≤7 |
-| `wrap_up` recap / hard cap / ask / actions / label / message | 300 / 1200 / 180 / 2 / 24 chars & 4 words / 300 |
+| `wrap_up` recap / hard cap / ask / actions / label / message | 300 / 1200 / 100 (was 180; changed in desktop 3.x) / 2 / 24 chars & 4 words / 300 |
 | Closing-message guidance | ≈120 words |
 | `start_session` fresh background | ≥80 chars; proposals expire 7 days |
 | Own-initiative session cards per turn | ≤3 |
@@ -446,7 +496,14 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 | Content search | ≤6 matches/file, 200-char preview |
 | Transcript search | 4 files concurrently; snippet 20 before / 80 after |
 | Stats cache | 60 s |
-| Pool limits (per-repo max, reap age) | configurable settings; defaults not determined |
+| Pool limits (per-repo max, reap age) | configurable settings; defaults 3 worktrees / 24 h (changed in desktop 3.x; pool gated) |
+| `.worktreeinclude` caps | 256 patterns; ≤1024 bytes and ≤32 segments each |
+| Transcript search per-file cap | ~50 MB |
+| `move_sessions` batch | ≤100 ids |
+| Storage-usage cache | 1 min |
+| Worktree cleanup inactivity choices | 30 / 60 / 90 days |
+| Auto-archive defaults | on PR close: off; inactive days: 0 (off) |
+| Keep-awake defaults | while working: on; on battery: on |
 
 ---
 
@@ -477,6 +534,9 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 10. **T10 — Polling engines need dedup keys, backoff and batching**, wait for sibling checks, filter comment authors, replace rather than stack queued wakes, defer at the process cap, and forbid the model from polling.
 11. **T11 — Cap autonomous wake-ups** (10 without a human; wake only when all children idle; delegated sessions can't claim "user asked").
 12. **T12 — Cheap @-mention search**: VCS file list + bitmask-prefiltered subsequence scorer, hash-versioned listings; brute-force transcript search with a raw-line prefilter.
+13. **T13 — Expose the whole GUI as tools, but fence the dangerous ones.** Sidebar, panes, split view, storage and PR controls can all be model-callable; destructive or trust-changing actions (delete, permission mode, discarding work, auto-merge) are always carded, and security settings are never settable from chat.
+14. **T14 — Automatic archiving needs explicit holds.** Archive only on opt-in, and hold while a turn runs, work would be lost, the user is looking, or the user recently restored the session; keep dirty worktrees rather than deleting them.
+15. **T15 — Overlay local agent config into new worktrees, with caps.** Copy untracked agent config and local memory files into fresh trees, and bound the include-pattern file so a bad pattern list cannot stall creation.
 
 ---
 
@@ -485,7 +545,7 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 - Approval-card rendering, the scheduled-run approval-days UI and notification approval rules are inferred from host fields only. Confidence: inferred.
 - Full classifier policy prose for host tools (~45 KB) was only sampled; an implementer must author their own.
 - How asides physically reach the engine mid-turn is partly inferred.
-- Defaults for per-repo warm-worktree max and reap age are unknown.
+- Defaults for per-repo warm-worktree max and reap age are unknown. *(changed in desktop 3.x)* Now known (3 / 24 h); the pool's rollout state is still unknown.
 - Exact engine behaviour for "rapid follow-up preempt" and "per-task stop" capabilities is inferred (follow-up preempts in-flight turn; stop per background task).
 - Remote-control bridge transport and cloud hand-off packaging were only skimmed.
-- Rollout state of gated features is unknown.
+- Rollout state of gated features is unknown. In desktop 3.x the turn server, side-session tools, warm pool and spare pre-warm were all still gated and not live in the reference session.

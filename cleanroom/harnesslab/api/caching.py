@@ -9,7 +9,11 @@ P05.
   ending in thinking/empty text); marker on the last content block; a fork that
   must not write cache moves it back one message; an optional second marker can
   pin a fork point (01 R42).
-* ``choose_ttl``: first match wins, 01 R44.
+* ``choose_ttl``: first match wins, 01 R44 (incl. the 2.1.304 refinements: an agent's
+  ``1h`` is skipped when the caller disallows 1 h; ``ENABLE_PROMPT_CACHING_1H_BEDROCK``
+  forces 1 h only on Bedrock).
+* ``messages_ttl``: 01 R44a - ``CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`` writes the
+  rolling message breakpoint with 5 m while system/tool breakpoints keep R44's TTL.
 * ``caching_disabled``: ``DISABLE_PROMPT_CACHING`` (+ per-family variants, 01 R45).
 * ``estimate_uncached_tail``: tokens after the last breakpoint with an
   attributed reason (01 R43).
@@ -125,8 +129,11 @@ def choose_ttl(
     query_source: str,
     is_subscriber: bool,
     agent_ttl: TTL | None = None,
+    allow_1h: bool = True,
+    provider: str | None = None,
 ) -> TTL:
-    """01 R44, first match wins."""
+    """01 R44, first match wins. ``allow_1h=False`` makes an agent's ``1h`` request
+    fall through; ``provider`` is e.g. ``"bedrock"`` (step 5)."""
     main = query_source in MAIN_SOURCES
     if env_truthy(env, "FORCE_PROMPT_CACHING_5M"):
         return "5m"
@@ -135,13 +142,22 @@ def choose_ttl(
         return t
     if t := _valid(settings.get("promptCacheTtl" if main else "subagentPromptCacheTtl")):
         return t
-    if t := _valid(agent_ttl):
+    if (t := _valid(agent_ttl)) and (t != "1h" or allow_1h):
         return t
     if env_truthy(env, "ENABLE_PROMPT_CACHING_1H"):
+        return "1h"
+    if env_truthy(env, "ENABLE_PROMPT_CACHING_1H_BEDROCK") and provider == "bedrock":
         return "1h"
     if is_subscriber and query_source in LONG_TTL_SOURCES:
         return "1h"
     return "5m"
+
+
+def messages_ttl(env: Mapping[str, str], system_ttl: TTL) -> TTL:
+    """01 R44a (since 2.1.304): the TTL for the rolling *message* breakpoint. Only
+    ``5m`` is accepted for ``CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL``; anything else
+    leaves the R44 choice in place."""
+    return "5m" if (env.get("CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL") or "").strip() == "5m" else system_ttl
 
 
 def caching_disabled(env: Mapping[str, str], model_id: str) -> bool:

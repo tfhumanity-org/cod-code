@@ -128,4 +128,7 @@ def if_filter_matches(if_rule: str, payload: dict[str, Any], *, cwd: str) -> boo
     tool_input = payload.get("tool_input") or {}
     if not isinstance(tool_input, dict):
         return False
-    return rule_matches_call(rule, tool_name, tool_input, cwd=cwd, aliases=payload.get("tool_aliases", []) or [])
+    server = (payload.get("mcp_server") or {}).get("name") if isinstance(payload.get("mcp_server"), dict) else None
+    return rule_matches_call(
+        rule, tool_name, tool_input, cwd=cwd, aliases=payload.get("tool_aliases", []) or [], mcp_server=server
+    )

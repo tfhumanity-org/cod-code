@@ -5,8 +5,11 @@ Implements spec 07 §2.5 (server config types; tool name
 ``[A-Za-z0-9_-]`` -> ``_``), R16 (managed servers: http/sse + https only, no
 ``${VAR}`` expansion, no control chars), R18 + §4.3 (flatten top-level
 ``oneOf``/``anyOf``; drop only tools whose schema the API would reject; cap
-descriptions at 2048 ``CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH``; strip
-tool-invocation-like markup), R19 (connect backoff 500/1500/4000 ms; batches 3
+descriptions at ``CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH``, default 4096 - 16,384 on a
+first-party API path, and no cap for Anthropic first-party servers - since 2.1.296;
+strip tool-invocation-like markup), R18a (result ``_meta["claude/endTurn"]`` ends the
+turn; ``_meta["claude/endTurnHonorsStopHooks"]`` ends it through Stop hooks, which may
+veto - ``ToolOutput.end_turn = "completed_via_stop_hooks"``, handled by ``loop.query``), R19 (connect backoff 500/1500/4000 ms; batches 3
 local / 20 remote; non-blocking by default with an ``alwaysLoad`` blocking
 group), R21-R22 + §4.4 (total and idle timeouts; auto-background after 120 s;
 "outcome unknown, verify first" on interruption), R23 + §4.5 (25 000-token
@@ -30,6 +33,13 @@ Design choices
   (default: the same chars/4 + 1600-per-image estimate, since there is no
   token-count API offline). Images that do not fit are dropped with a note -
   there is no stdlib image downscaler (WORKPLAN G6).
+* ``McpTransport.call_tool`` may return either a list of content blocks or a
+  ``CallToolResult``-shaped dict ``{"content": [...], "_meta": {...}, "isError": bool}``;
+  only the dict form can carry the R18a end-turn flags. The server-gated variant
+  that cancels the end-turn when a sibling call errored (default off) is not modelled.
+* First-party status is a config flag (``McpServerConfig.first_party``) and the
+  first-party API path a ``register_tools`` argument; how the real client detects
+  either is not specified.
 * Idle timeouts need transport progress events, which the Protocol does not
   carry yet; ``tool_timeouts`` computes the values and ``McpTool`` enforces the
   total timeout and abort.
@@ -55,7 +65,10 @@ from harnesslab.config import env_int, env_truthy
 from harnesslab.tools.base import Tool, ToolCallContext, ToolOutput
 from harnesslab.types import ImageBlock, TextBlock
 
-DESCRIPTION_CAP = 2048
+DESCRIPTION_CAP = 4096  # was 2048 before 2.1.296 (07 R18)
+FIRST_PARTY_PATH_DESCRIPTION_CAP = 16_384
+META_END_TURN = "claude/endTurn"
+META_END_TURN_VIA_STOP_HOOKS = "claude/endTurnHonorsStopHooks"
 DEFAULT_OUTPUT_TOKENS = 25_000
 IMAGE_TOKENS_ESTIMATE = 1600
 META_STRIP_CHARS = 65_536
@@ -95,6 +108,7 @@ class McpServerConfig:
     always_load: bool = False
     source: str = "project"  # sdk | plugin | user | project | managed ...
     disable_auto_background: bool = False
+    first_party: bool = False  # an Anthropic first-party server on the Anthropic API host (07 R18: not cut)
 
 
 @dataclass
@@ -107,8 +121,9 @@ class McpToolSpec:
 class McpTransport(Protocol):
     def list_tools(self) -> list[McpToolSpec]: ...
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
-        """Return MCP content blocks (``{"type": "text", "text": ...}`` / image)."""
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
+        """Return MCP content blocks (``{"type": "text", "text": ...}`` / image), or a
+        ``{"content": [...], "_meta": {...}, "isError": bool}`` result (07 R18a)."""
         ...
 
 
@@ -122,7 +137,7 @@ class InProcessMcpServer:
     def list_tools(self) -> list[McpToolSpec]:
         return [spec for spec, _ in self.tools.values()]
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
         return self.tools[name][1](arguments)
 
 
@@ -327,6 +342,18 @@ def _to_content(blocks: list[dict[str, Any]]) -> list[Any]:
     return out
 
 
+def end_turn_from_meta(meta: Any) -> str | None:
+    """07 R18a: the result-level ``_meta`` end-turn request, if any. The Stop-hook
+    variant wins when both flags are set (it is the more conservative one)."""
+    if not isinstance(meta, dict):
+        return None
+    if meta.get(META_END_TURN_VIA_STOP_HOOKS) is True:
+        return "completed_via_stop_hooks"
+    if meta.get(META_END_TURN) is True:
+        return "completed"
+    return None
+
+
 class McpTool(Tool):
     """Wraps one MCP tool as a harness ``Tool`` (deferred by default)."""
 
@@ -339,6 +366,8 @@ class McpTool(Tool):
         self.transport = transport
         self.env = dict(env or {})
         self.name = name or mcp_tool_name(server.name, spec.name)  # type: ignore[misc]
+        # whole normalized server name: rules match on it, never on a prefix (04 R10, 07 R17)
+        self.mcp_server_name = normalize_server_name(server.name)
         self.input_schema = schema if schema is not None else spec.input_schema  # type: ignore[misc]
         self._description = description if description is not None else spec.description
         self.always_load = server.always_load  # type: ignore[misc]
@@ -350,10 +379,18 @@ class McpTool(Tool):
     def prompt(self, model_id: str = "", lean: bool = True) -> str:
         return self.description()
 
-    def _finish(self, blocks: list[dict[str, Any]]) -> ToolOutput:
+    def _finish(self, result: list[dict[str, Any]] | dict[str, Any]) -> ToolOutput:
+        meta: Any = None
+        is_error = False
+        if isinstance(result, dict):  # CallToolResult shape
+            meta, is_error = result.get("_meta"), bool(result.get("isError"))
+            blocks = list(result.get("content") or [])
+        else:
+            blocks = list(result or [])
         limit = env_int(self.env, "MAX_MCP_OUTPUT_TOKENS", DEFAULT_OUTPUT_TOKENS, lo=1)
         capped = cap_output(blocks, limit, footer=self.env.get("MCP_TRUNCATION_PROMPT_OVERRIDE") or None)
-        return ToolOutput(data=capped, blocks=_to_content(capped))
+        end_turn = end_turn_from_meta(meta)
+        return ToolOutput(data=capped, blocks=_to_content(capped), is_error=is_error, end_turn=end_turn)  # type: ignore[arg-type]
 
     def call(self, input: dict[str, Any], call_ctx: ToolCallContext) -> ToolOutput:
         """Run the call in a worker thread so abort / timeout / auto-background can act (§4.4)."""
@@ -383,7 +420,7 @@ class McpTool(Tool):
                 return ToolOutput(data=f"The MCP tool timed out after {int(total_ms)} ms. " + UNKNOWN_OUTCOME_TEXT, is_error=True)
         if "error" in box:
             return ToolOutput(data=f"MCP tool error: {box['error']}", is_error=True)
-        return self._finish(list(box.get("blocks") or []))
+        return self._finish(box.get("blocks") or [])
 
     def _background(self, done: threading.Event, box: dict[str, Any], call_ctx: ToolCallContext) -> ToolOutput:
         """06 R44: a long call becomes a background task that notifies on completion."""
@@ -396,13 +433,13 @@ class McpTool(Tool):
                 return
             task.meta["notified"] = True
             if "error" in box:
+                ctx.notifications.notify(task.id, "failed", f"{self.name} failed", str(box["error"]))  # queue, then finish
                 ctx.tasks.finish(task.id, "failed", error=str(box["error"]))
-                ctx.notifications.notify(task.id, "failed", f"{self.name} failed", str(box["error"]))
                 return
-            out = self._finish(list(box.get("blocks") or []))
+            out = self._finish(box.get("blocks") or [])
             text = "\n".join(b.text for b in (out.blocks or []) if isinstance(b, TextBlock))
-            ctx.tasks.finish(task.id, "completed", result=out.data)
             ctx.notifications.notify(task.id, "completed", f"{self.name} finished", text)
+            ctx.tasks.finish(task.id, "completed", result=out.data)
 
         threading.Thread(target=wait_and_notify, daemon=True).start()
         return ToolOutput(
@@ -411,10 +448,14 @@ class McpTool(Tool):
         )
 
 
-def register_tools(server: McpServerConfig, transport: McpTransport, *, env: Mapping[str, str] | None = None) -> tuple[list[Tool], list[str]]:
-    """``(tools, degraded_tool_names)`` (07 §4.3). A bad schema drops only that tool."""
+def register_tools(
+    server: McpServerConfig, transport: McpTransport, *, env: Mapping[str, str] | None = None, first_party_api: bool = False
+) -> tuple[list[Tool], list[str]]:
+    """``(tools, degraded_tool_names)`` (07 §4.3). A bad schema drops only that tool.
+    Descriptions are capped (07 R18) unless the server is first-party."""
     env = env or {}
-    cap = env_int(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", DESCRIPTION_CAP, lo=1)
+    default_cap = FIRST_PARTY_PATH_DESCRIPTION_CAP if first_party_api else DESCRIPTION_CAP
+    cap: int | None = None if server.first_party else env_int(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", default_cap, lo=1)
     no_prefix = server.type == "sdk" and env_truthy(env, "CLAUDE_AGENT_SDK_MCP_NO_PREFIX")
     tools: list[Tool] = []
     degraded: list[str] = []
@@ -423,7 +464,9 @@ def register_tools(server: McpServerConfig, transport: McpTransport, *, env: Map
         if not api_accepts(schema):
             degraded.append(spec.name)
             continue
-        desc = strip_invoke_markup(spec.description or "")[:cap]
+        desc = strip_invoke_markup(spec.description or "")
+        if cap is not None:
+            desc = desc[:cap]
         name = spec.name if no_prefix else mcp_tool_name(server.name, spec.name)
         tools.append(McpTool(server, spec, transport, name=name, description=desc, schema=schema, env=env))
     return tools, degraded

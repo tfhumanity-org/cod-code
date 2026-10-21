@@ -2,7 +2,9 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 
-Confidence tags: **observed** = behaviour seen directly in the analysed product; **inferred** = reasoned from surrounding behaviour.
+Confidence tags: **observed** = behaviour seen directly in the analysed product; **inferred** = reasoned from surrounding behaviour; **observed (changelog)** = known only from the official changelog bundled with the product, not independently traced in code.
+
+Reference version: CLI 2.1.304 (first written against 2.1.295; items that changed since are marked "since 2.1.29x" or "changed in 2.1.3xx").
 
 ---
 
@@ -72,6 +74,8 @@ Behaviors: allow | ask | deny   (precedence by behavior: deny > ask > allow, reg
 ```
 
 Examples: `Bash(git status:*)` (prefix), `Bash(npm run *)` (wildcard), `Edit(src/**)`, `Read(~/.ssh/**)`, `WebFetch(domain:example.com)`, `mcp__github`, `mcp__github__*`, `mcp__github__create_issue`.
+
+MCP rules name the server by its whole normalized name (since 2.1.299, see R10): `mcp__a` covers only the server normalized to `a`, never a server normalized to `a__b` or `a_`. For a server whose normalized name contains `__`, write `mcp__<whole name>` or `mcp__<whole name>__*`.
 
 ### 2.4 Circuit-breaker table
 
@@ -164,23 +168,26 @@ Response: `{behavior:"allow", updatedInput?, updatedPermissions?, toolUseID?, de
 - **R1** `bypassPermissions` set as `defaultMode` from project or local settings MUST be ignored (those files are repository-controlled); only policy, user or flag sources may grant it. Confidence: observed.
 - **R2** Policy keys `permissions.disableBypassPermissionsMode: "disable"` and `permissions.disableAutoMode: "disable"` MUST disable those modes. Confidence: observed.
 - **R3** Switching to bypass at runtime MUST fail unless the session was started with `--dangerously-skip-permissions`; distinct errors for restricted, disabled and not-launched cases. Cloud sessions MUST reject bypass. Confidence: observed.
-- **R4** Entering plan mode records the previous mode and restores it on exit; `useAutoModeDuringPlan` (default true) lets plan mode apply auto semantics. Confidence: observed.
+- **R4** Entering plan mode records the previous mode and restores it on exit; `useAutoModeDuringPlan` (default true) lets plan mode apply auto semantics. Confidence: observed. (changed in 2.1.299) A PreToolUse hook allow no longer lets a write run in plan mode; and when plan mode will not prompt because bypass is available, a one-time notice says so. Confidence: observed (changelog).
 
 ### Rule pipeline
 - **R5** The pipeline MUST evaluate in the order of §4.1. Confidence: observed.
+- **R5a** (since 2.1.304) If a tool's own permission check throws because of an internal fault, or needs a working directory the session does not have, the call MUST be denied (fail closed) with a message that the check could not complete and that retrying will be denied the same way. Confidence: observed.
 - **R6** If tool input contains unknown keys that were set aside, an allow from the tool check MUST be downgraded to passthrough. Confidence: observed.
 - **R7** Bash prefix rules (`cmd:*`), wildcard rules (unescaped `*`) and exact rules MUST be distinguished (§4.2). Confidence: observed.
 - **R8** The rule validator SHOULD warn when: a wildcard sits before a subcommand (it also matches injected options, which for git can execute code); `*` is mixed with trailing `:*`; rules target Write or Glob (file checks consult only Edit and Read rules). Confidence: observed.
 - **R9** File-pattern tools (Read, Write, Edit, Glob, NotebookRead, NotebookEdit, Cd) match gitignore-style globs. WebFetch rules MUST use `domain:<host>`; WebSearch rules MUST NOT contain wildcards. Confidence: observed.
-- **R10** MCP allow rules may use a wildcard tool name only after a literal `mcp__<server>__` prefix; deny and ask rules may use wildcards anywhere. Confidence: observed.
+- **R10** In MCP allow rules, a wildcard may stand only for the tool name, following a fully spelled-out `mcp__<server>__`; deny and ask rules can put wildcards in any position. (changed in 2.1.299) The `<server>` part MUST be compared against the server's whole normalized name, not used as a prefix: an allow for `mcp__a` no longer grants tools of a server normalized to `a__b` or `a_`, and deny/ask rules of the form `mcp__<server>` now take effect for servers whose normalized names contain `__`. The same whole-name matching applies to MCP entries in an agent definition's `tools:` list. Users who relied on prefix-style allows will see new prompts. Confidence: observed (changelog).
 - **R11** While auto mode is active, allow rules that would let the model run arbitrary code without the classifier MUST be suspended (§4.6). `autoMode.classifyAllShell` suspends all shell allow rules. Confidence: observed.
 
 ### Bash analysis
 - **R12** Shell commands MUST be parsed with a real shell grammar into simple commands (argv, env assignments, redirects) or flagged too-complex; overlong commands skip read-only analysis. Confidence: observed.
 - **R13** Read-only fast-allow per §4.3. Confidence: observed.
-- **R14** Compound commands: check each subcommand and combine by severity deny(3) > ask(2) > passthrough(1) > allow(0); whole is allowed only if every part is. Forced asks: more than one `cd`; `cd` followed by git (could load untrusted hooks/config); creating git-internal directories then running git. Confidence: observed.
+- **R14** Compound commands: check each subcommand and combine by severity deny(3) > ask(2) > passthrough(1) > allow(0); whole is allowed only if every part is. Forced asks: more than one `cd`; `cd` followed by git (could load untrusted hooks/config); creating git-internal directories then running git. (since 2.1.296) A command that assigns `BASH_ARGV0` and then uses it also forces an ask. Confidence: observed (the last item: observed (changelog)).
 - **R15** "Always allow" suggestions derive a command prefix from declarative command specs (subcommands, which args are themselves commands), recursion depth ≤2 and ≤10 steps; no model call. Confidence: observed (older versions used a model — inferred).
-- **R16** `rm`/`rmdir` targeting system, home or workspace roots, or a target that may expand to empty (e.g. unset variable), MUST raise a `dangerousRemoval` safety check. Confidence: observed.
+- **R16** `rm`/`rmdir` targeting system, home or workspace roots, or a target that may expand to empty (e.g. unset variable), MUST raise a `dangerousRemoval` safety check. Confidence: observed. (changed in 2.1.296) On Windows Git Bash, POSIX-style drive paths into a user's home (e.g. `/c/Users/<name>`) count as home targets, so recursive removal asks even in bypass mode. Confidence: observed (changelog).
+- **R16a** (since 2.1.304) Removing a mounted volume, the directory that holds mount points, or a top-level entry of a mounted drive MUST also raise `dangerousRemoval` (explicit approval, never auto-allowed). Covered locations: `/Volumes/…`, `/System/Volumes/…`, `/mnt/<x>`, `/mnt/<drive>/<x>`, `/media/…`, `/run/media/…`. Env `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT` turns this case off. Confidence: observed.
+- **R16b** (changed in 2.1.299) Inline shell scripts (`sh -c '…'` and similar) MUST NOT raise an `rm` prompt merely for being an inline script; they ask only if the script visibly runs `rm`. A removal assembled at run time inside a script the analyser cannot read prompts only when `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT=1`. Confidence: observed (changelog).
 - **R17** `sed` scripts using write or execute commands, redirect-borne content, and process substitution MUST ask. A parallel analyser exists for PowerShell. Confidence: observed.
 
 ### Safety checks
@@ -195,7 +202,7 @@ Response: `{behavior:"allow", updatedInput?, updatedPermissions?, toolUseID?, de
 - **R24** In auto mode a PreToolUse hook "allow" MUST still go to the classifier. Confidence: observed.
 - **R25** The classifier input MUST be a curated projection (§4.5). Confidence: observed.
 - **R26** Users MAY customise via `autoMode.allow`, `autoMode.soft_deny`, `autoMode.hard_deny`, `autoMode.environment` (string arrays; the literal `"$defaults"` splices in built-ins). Confidence: observed.
-- **R27** Classifier model selection: remote config (per main model or single), vetted against org model policy; else a fixed mid-tier default; else the main-loop model. Temperature from `CLAUDE_CODE_AUTO_MODE_TEMPERATURE` (default 1). Confidence: observed.
+- **R27** Classifier model selection (changed in 2.1.302): (1) remote config (per main model or single), vetted against org model policy; (2) else env `CLAUDE_CODE_AUTO_MODE_MODEL`, also vetted against org model policy; if both are present the server-configured model wins and a warning is logged; (3) else a fixed mid-tier default; else the main-loop model. The env var affects only the client-side classifier, not a server-side one (R28). Temperature from `CLAUDE_CODE_AUTO_MODE_TEMPERATURE` (default 1). Confidence: observed.
 - **R28** A server-side classifier MAY replace the local one, with the verdict delivered in the API response. Confidence: observed (internals unknown).
 - **R29** While in auto mode, the main agent SHOULD be instructed: on a block, first try an alternative no rule blocks (feature branch, synthetic data, narrower scope); otherwise collect blocked asks and raise all of them to the user before ending the turn, never dropping one. Confidence: observed.
 
@@ -206,20 +213,33 @@ Response: `{behavior:"allow", updatedInput?, updatedPermissions?, toolUseID?, de
 - **R31** Matchers: empty, `*` or `.*` match all; a pattern consisting only of identifier characters and `|` (some events also allow `,`, space, `-`) is split and compared exactly (including aliases); otherwise treat as a regex over the name, its aliases and MCP family names; an invalid regex never matches and is logged. The matched field depends on the event (tool name, source, trigger, notification type, agent type, MCP server name, load reason, file basename, …). Confidence: observed.
 - **R32** The `if` field filters with permission-rule syntax using the same matcher as permission rules. Confidence: observed.
 - **R33** Exit codes: **0** success, stdout parsed as JSON if possible (for UserPromptSubmit, SessionStart and Setup, plain stdout becomes model context); **2** blocking — stderr fed to the model and the action blocked (Stop/SubagentStop: model is told to keep going; UserPromptSubmit: prompt erased; PreCompact: compaction blocked); **other** non-blocking — stderr shown to user only. `onFailure: "block"` converts spawn failure, timeout, other exits or invalid JSON into exit-2 semantics for blocking-capable events. Confidence: observed.
-- **R34** Hooks for one event run in parallel on the same original input; command hooks are de-duplicated by command string, prompt/agent hooks by prompt+if. Decisions merge per §4.7. Confidence: observed.
+- **R33a** (changed in 2.1.299) Exceptions to "other exit codes are non-blocking", where a guard that cannot run now fails closed: (a) on Windows, PreToolUse and PermissionRequest command hooks with no `shell` set block when Git for Windows is missing instead of being skipped; (b) when a plugin hook that can block an action cannot receive the event or cannot answer, the action is refused, and if the tool already ran its result is withheld from the model. Ordinary CLI command hooks keep R33 semantics. Confidence: observed (changelog).
+- **R33b** (since 2.1.304) Hook output larger than 1 MiB is not passed on; it is replaced by a short note that the hook printed more than is forwarded (seen on the plugin hook runner path). Confidence: observed.
+- **R34** Hooks for one event run in parallel on the same original input; command hooks are de-duplicated by command string, prompt/agent hooks by prompt+if. Decisions merge per §4.7. Confidence: observed. (changed in 2.1.302) At most 12 prompt or agent hooks of one event run at once; the rest wait in a queue. No cap is stated for command hooks. Confidence: observed (changelog).
+- **R34a** (changed in 2.1.299) UserPromptSubmit hooks MUST run before skill or slash-command expansion, so a blocking hook also stops any shell the command would embed. A UserPromptSubmit hook declared in a skill's own frontmatter therefore first fires on the prompt after the one that loaded the skill. Confidence: observed (changelog).
+- **R34b** (since 2.1.304) When an MCP tool result asks the harness to end the turn (doc 07), Stop hooks still run and may keep the turn going, exactly as for a normal end of turn. Behind a remote switch that defaults on. Confidence: observed.
 - **R35** Hook/rule interplay: a hook deny ends the call; a hook allow is still subject to deny rules, ask rules and safety checks; a hook ask forces a prompt even if the classifier would allow; an allow carrying `updatedInput` satisfies tools that require user interaction. Confidence: observed.
+- **R35a** (since 2.1.300) `updatedInput` returned by PreToolUse or PermissionRequest hooks MUST be validated as if the model had sent it: parse it against the tool's schema and drop unknown keys (warn and count them); refuse keys in the harness-reserved namespace; then run the tool's `validate_input`. If validation rejects the rewrite, or the check itself throws, deny the call with a message making clear that the model's input was valid and the hook's rewrite was not. Enforcement sits behind a remote switch; the changelog presents it as shipped behaviour (default on, inferred). Confidence: observed.
+- **R35b** Hosted-session restrictions on hook approvals (cloud collaboration and similar hosted sessions): a PermissionRequest allow whose `updatedPermissions` contains a `setMode` update has that update dropped there, and also where an MCP tool is declared to run code (observed; since 2.1.300); in hosted auto mode, PermissionRequest hooks cannot approve shell commands or subagents (observed (changelog); since 2.1.299); hook rewrites of input or output for calls that execute on another machine are refused or ignored (observed). Confidence: as marked.
 - **R36** Timeouts: command/http/mcp_tool 600 s; prompt 30 s; agent 60 s and ≤50 turns (runs in dontAsk mode, may only Read the transcript, returns via a structured-output tool); SessionEnd 1.5 s default, up to 60 s via `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`. Timed-out output is discarded; `timeoutFailsClosed` blocks PreToolUse/UserPromptSubmit on timeout. Confidence: observed.
 - **R37** Prompt hooks use structured output `{ok: bool, reason: str, impossible?: bool}` with thinking off. For Stop-type checks the evaluator receives the transcript and must cite evidence; `impossible: true` lets a goal loop terminate. If too long, retry with half the transcript. Confidence: observed.
 - **R38** Only `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA` are expanded in exec-form args. `CLAUDE_ENV_FILE` is provided to SessionStart, CwdChanged and FileChanged; exports written there persist into later shell calls. `CLAUDE_EFFORT` is exported. Confidence: observed.
 - **R39** Settings `disableAllHooks`, `allowManagedHooksOnly`, `allowedHttpHookUrls` MUST be honoured. Hooks run outside the OS sandbox. Confidence: observed.
+- **R39a** (changed in 2.1.304) A managed (policy) settings document containing a PreToolUse or PermissionRequest hook entry that fails to load MUST stay in effect for its other keys, but its hooks are not run; a stderr banner warns that guard hooks are not loaded. User and project settings files with errors are still skipped as a whole. Since 2.1.299, `claude -p` prints settings validation failures to stderr (observed (changelog)). Confidence: observed.
+- **R39b** (since 2.1.304) Skill hook budget: per session, the skills from one source may together register at most 1024 hooks and 16,384 characters of matcher text. A skill whose hooks would exceed the budget registers none of its hooks and also receives none of its `allowed-tools` grants (all or nothing), and the model is told to warn the user that those hooks are not active, so nothing is checking the calls they were meant to guard. Confidence: observed.
 - **R40** PostToolUse `classifierContext` from all hooks combined (≤2000 UTF-16 units) is passed to the classifier as host-asserted intent. Confidence: observed.
 
 ### Sandbox
 - **R41** Shell commands run in a per-command OS sandbox (§4.8). Hooks are not sandboxed. Confidence: observed.
+- **R41a** (since 2.1.304) Linux: the seccomp filter also blocks `AF_VSOCK` sockets unless `allowAllUnixSockets` is true. When no seccomp helper is available and bubblewrap cannot disable nested user namespaces, a warning MUST be shown, because a nested namespace could undo write denies. Confidence: observed.
+- **R41b** (changed in 2.1.299) macOS: a denied path MUST also be denied when reached through a symlink's real location; glob allow entries are re-checked when their root is swapped for a symlink; braces and parentheses in folder names are parsed consistently; sandboxed commands may not write into `--plugin-dir` folders. Confidence: observed (changelog).
 - **R42** Always write-protected even inside writable roots: `.gitconfig`, `.gitmodules`, `.bashrc`, `.bash_profile`, `.zshrc`, `.zprofile`, `.profile`, `.ripgreprc`, `.mcp.json`, `.vscode`, `.idea`, `.claude/commands`, `.claude/agents`, `.git/hooks`, and `.git/config` unless `allowGitConfig`. Discovered by a bounded-depth file scan. Parents of protected paths MUST NOT be unlinkable/renamable. Confidence: observed.
 - **R43** Network egress goes through a host-side HTTP and SOCKS proxy enforcing §4.9. Confidence: observed.
-- **R44** Credential masking: the sandbox sees sentinel values; the proxy substitutes real secrets only for configured hosts and re-signs AWS SigV4 requests; per-credential mode `mask` or `deny`. Optional TLS interception with a provided CA. Confidence: observed.
+- **R43a** (since 2.1.304) The proxy MUST refuse a tunnelled request when the TLS SNI, the request-target authority or the `Host` header disagrees with the CONNECT target, or when more than one `Host` header is present. Confidence: observed.
+- **R43b** (since 2.1.304) Setting `sandbox.network.ambiguousRequestTarget` (e.g. `"refuse"`): when a request path reads differently as written and after normalization (dot segments, repeated leading slashes, backslashes), nothing is forwarded. Confidence: observed (full value set inferred).
+- **R44** Credential masking: the sandbox sees sentinel values; the proxy substitutes real secrets only for configured hosts and re-signs AWS SigV4 requests; per-credential mode `mask` or `deny`. Optional TLS interception with a provided CA. Confidence: observed. (since 2.1.304) The experimental TLS termination gains a handshake timeout (`handshakeTimeoutMs`, default 10,000) and a cap on concurrent tunnels (`maxTunnels`). Confidence: observed (exact key nesting inferred).
 - **R45** `autoAllowBashIfSandboxed` (default true) lets sandboxed shell calls skip whole-tool ask rules and prompts. `excludedCommands` run unsandboxed but still pass permissions (convenience only). `dangerouslyDisableSandbox` is honoured only when `allowUnsandboxedCommands` is true and always forces an ask. `failIfUnavailable` makes a missing sandbox a startup error. The shell tool guidance SHOULD tell the model to retry with the disable flag directly rather than asking in prose, since the retry itself is gated. Confidence: observed.
+- **R45a** (changed in 2.1.300) The `/sandbox` UI speaks of sandboxing "commands" rather than Bash, and strict mode applies to every shell tool (PowerShell as well as Bash). The `--sandbox`/`--no-sandbox` options of the remote-control command were removed; `sandbox.enabled` in settings is the single switch. Confidence: observed.
 - **R46** Sandbox violations MUST be attributable to the originating command and reported back. Confidence: observed.
 
 ### Host protocol
@@ -238,9 +258,19 @@ def decide(tool, inp, ctx):
     h = run_pretooluse_hooks(tool, inp, ctx)            # §4.7
     if h.behavior == "deny":
         return h
-    inp = h.updated_input or inp
+    if h.updated_input is not None:                     # R35a: treat a rewrite like model input
+        try:
+            new = tool.schema.parse(h.updated_input, drop_unknown=True)
+            if has_reserved_keys(new) or not tool.validate_input(new).ok:
+                return deny(msg="model input was valid; hook rewrite was not")
+            inp = new
+        except Exception:
+            return deny(msg="hook rewrite could not be validated")
 
-    d = rule_pipeline(tool, inp, ctx)
+    try:
+        d = rule_pipeline(tool, inp, ctx)
+    except Exception:                                   # R5a: fail closed
+        return deny(msg="permission check failed; a retry is denied the same way")
     if h.behavior == "allow":
         if d.behavior == "deny" or d.reason.type in ("rule_ask", "safetyCheck"):
             pass                                        # rules override hook allow
@@ -326,8 +356,11 @@ def webfetch_rule_matches(rule, url):
     return rule.content.startswith("domain:") and host(url) == rule.content[7:]
 
 def mcp_rule_matches(rule, tool_name):
-    if rule.tool_name == f"mcp__{server_of(tool_name)}":       return True
-    return fnmatch(tool_name, rule.tool_name)                   # validity checked at load (R10)
+    server = whole_normalized_server_name(tool_name)            # since 2.1.299: no prefix match
+    if rule.tool_name == f"mcp__{server}":                      return True
+    if rule.tool_name.startswith(f"mcp__{server}__"):
+        return fnmatch(tool_name, rule.tool_name)               # validity checked at load (R10)
+    return False
 ```
 
 For compound commands, each subcommand is matched separately; an allow rule must cover every subcommand.
@@ -551,7 +584,8 @@ def run_hooks(event, payload, ctx):
                 continue
             specs.append(h)
     specs = dedupe(specs, key=lambda h: h.command if h.type == "command" else (h.prompt, h.if_))
-    results = parallel([lambda h=h: run_one(h, payload) for h in specs])   # same original input
+    results = parallel([lambda h=h: run_one(h, payload) for h in specs],   # same original input
+                       max_concurrent={"prompt": 12, "agent": 12})         # R34, since 2.1.302
     return merge(results)
 
 def run_one(h, payload):
@@ -633,7 +667,8 @@ def sandbox_wrap(cmd, cfg):
             args += ["--unshare-net"]
             args += bind_proxy_sockets(cfg)         # unix sockets bridged by socat to host proxy
         args += ro_binds(cfg.read) + rw_binds(cfg.allow_write) + ro_overlays(protected_paths(cfg))
-        inner = ["apply-seccomp", "--block-af-unix"] if not cfg.allowAllUnixSockets else []
+        inner = ["apply-seccomp", "--block-af-unix", "--block-af-vsock"] if not cfg.allowAllUnixSockets else []
+        # flag spelling illustrative; AF_VSOCK blocking since 2.1.304 (R41a)
         env = {"HTTP_PROXY": "http://localhost:3128", "ALL_PROXY": "socks5://localhost:1080"}
         return args + ["--", *inner, "bash", "-c", cmd], env
     raise SandboxUnavailable   # fatal if failIfUnavailable
@@ -647,6 +682,14 @@ def watch_violations_darwin(cfg):
 ### 4.9 Network policy
 
 ```python
+def admit_tunnel(req, cfg):                     # R43a/R43b, since 2.1.304
+    if len(req.host_headers) > 1:                return False
+    if any(v and v != req.connect_target for v in (req.sni, req.target_authority, req.host_header)):
+        return False
+    if cfg.ambiguousRequestTarget == "refuse" and req.path != normalize(req.path):
+        return False
+    return allow_host(req.connect_target.host, req.call_ctx, cfg)
+
 def allow_host(host, call_ctx, cfg):
     if matches_any(host, cfg.deniedDomains):     return False
     if matches_any(host, cfg.allowedDomains):    return True
@@ -675,10 +718,14 @@ def allow_host(host, call_ctx, cfg):
 | classifierContext cap | 2000 UTF-16 units across hooks |
 | Severity variant | 0–100, boundary 50, thresholds server-supplied |
 | Hook timeouts | command/http/mcp_tool 600 s; prompt 30 s; agent 60 s & 50 turns; SessionEnd 1.5 s (≤60 s via `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`) |
+| Prompt/agent hook concurrency | ≤12 per event, rest queued (since 2.1.302) |
+| Hook output forwarded | ≤1 MiB (since 2.1.304) |
+| Skill hook budget | 1024 hooks and 16,384 matcher chars per skill source per session (since 2.1.304) |
+| TLS termination | `handshakeTimeoutMs` default 10,000; `maxTunnels` cap (since 2.1.304) |
 | Linux proxy ports in sandbox | HTTP 3128, SOCKS 1080 |
-| Settings keys | `permissions.{allow,ask,deny,defaultMode,additionalDirectories,disableBypassPermissionsMode,disableAutoMode}`, `useAutoModeDuringPlan`, `autoMode.{allow,soft_deny,hard_deny,environment,classifyAllShell}`, `hooks`, `disableAllHooks`, `allowManagedHooksOnly`, `allowedHttpHookUrls`, `sandbox.{autoAllowBashIfSandboxed,excludedCommands,allowUnsandboxedCommands,failIfUnavailable,allowGitConfig,allowPty,enableWeakerNetworkIsolation,enableWeakerNestedSandbox,allowAppleEvents,allowAllUnixSockets,network.{allowedDomains,deniedDomains,strictAllowlist},credentials.{files,envVars}}` |
+| Settings keys | `permissions.{allow,ask,deny,defaultMode,additionalDirectories,disableBypassPermissionsMode,disableAutoMode}`, `useAutoModeDuringPlan`, `autoMode.{allow,soft_deny,hard_deny,environment,classifyAllShell}`, `hooks`, `disableAllHooks`, `allowManagedHooksOnly`, `allowedHttpHookUrls`, `sandbox.{autoAllowBashIfSandboxed,excludedCommands,allowUnsandboxedCommands,failIfUnavailable,allowGitConfig,allowPty,enableWeakerNetworkIsolation,enableWeakerNestedSandbox,allowAppleEvents,allowAllUnixSockets,network.{allowedDomains,deniedDomains,strictAllowlist,ambiguousRequestTarget},credentials.{files,envVars}}` |
 | CLI | `--dangerously-skip-permissions`, `--permission-prompt-tool` |
-| Env | `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_AUTO_MODE_PRIOR_ASSISTANT_CONTEXT`, `CLAUDE_CODE_EVAL_CONFINED` |
+| Env | `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE`, `CLAUDE_EFFORT`, `CLAUDE_CODE_AUTO_MODE_PRIOR_ASSISTANT_CONTEXT`, `CLAUDE_CODE_EVAL_CONFINED`, `CLAUDE_CODE_AUTO_MODE_MODEL` (since 2.1.302), `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT` (since 2.1.304), `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT` (since 2.1.299) |
 
 (Exact nesting of some sandbox keys is inferred.)
 
@@ -714,6 +761,10 @@ def allow_host(host, call_ctx, cfg):
 - **T10** Sandbox the shell, proxy the network, mask the secrets: generate the OS profile per command, write-protect shell rc files and git hooks even inside writable roots, route all egress through a local proxy with deny-then-allow domain lists, hand the sandbox sentinel credentials that the proxy swaps per host, tag commands so violations are attributable, and tell the model to read the denial rather than guess.
 - **T11** Teach the agent how to respond to denials: say the action did not happen and must not be reported as done, forbid working around it by splitting or disguising, and in auto mode direct it to try a safer alternative first and batch remaining consent requests for the user.
 - **T12** Send rich, structured ask payloads to embedding hosts — default-to-no, suppress-always-allow, classifier-approvable, matched ask rule, and typed rule suggestions with a destination — so IDE and desktop hosts can render safe dialogs without parsing prose.
+- **T13** Treat an extension's rewrite of tool input as untrusted input: run it through the same schema and validator as the model's call, drop unknown keys, refuse reserved ones, and deny (blaming the extension) when it fails, rather than executing whatever the hook produced.
+- **T14** Match namespaced permission rules on whole names, never on string prefixes: a rule for one MCP server must not silently cover another server whose name happens to start the same way. Do the same wherever tool lists name servers (agent definitions).
+- **T15** When a guard cannot run, refuse instead of skipping it: a crashing permission check, an unreachable plugin hook or a Windows guard with no shell should all deny. When part of a managed policy fails to load, keep the rest of the policy in force and warn loudly instead of discarding the whole document.
+- **T16** Bound what a single extension source can register (hook count, matcher size), and make the bound all-or-nothing together with the permissions it grants, so a pack that loses its guards also loses the tool grants those guards were meant to police; tell the user when it happens.
 
 ---
 
@@ -728,3 +779,6 @@ def allow_host(host, call_ctx, cfg):
 - Windows sandboxing (reportedly a separate low-privilege user) was not examined.
 - `CLAUDE_CODE_EVAL_CONFINED` narrows allow rules to CLI-argument sources only; purpose unclear.
 - Exact settings-key nesting for some sandbox options is inferred.
+- Whether hook `updatedInput` validation (R35a) and the MCP end-turn Stop-hook path (R34b) are on for every user depends on remote switches; both default on in the analysed build.
+- The prompt/agent hook concurrency cap (12), MCP whole-name matching (R10), the Windows/plugin fail-closed cases (R33a) and the UserPromptSubmit ordering (R34a) are known from the bundled changelog only.
+- The full set of values for `sandbox.network.ambiguousRequestTarget` was not enumerated.

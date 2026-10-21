@@ -39,6 +39,7 @@ WindowInfo {
   window: int            # tokens the harness treats as the usable context window
   configured: bool
   source: "env" | "settings" | "server" | "experiment" | "model-default" | "auto" | "unknown-model"
+          # plus, since 2.1.296, a subagent-definition ceiling and a session override (R5a)
 }
 Levels {
   effective, warn, threshold, blocked, precompute: int
@@ -128,7 +129,9 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 - **R4** A "large turn" flag SHOULD be raised when the last assistant usage exceeds 200,000 tokens. *Observed.*
 
 ### Window resolution
-- **R5** The window MUST be resolved with this precedence: (1) env `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, clamped to [100k, 1M]; (2) user setting (per model, falling back to a default entry); (3) server-delivered client configuration; (4) experiment configuration; (5) model default (models billed differently above 200k are clamped to 200k; some large-window models default to a smaller window on certain surfaces); (6) the model's advertised context window. *Observed.*
+- **R5** The window MUST be resolved with this precedence: (1) env `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, clamped to [100k, 1M]; (2) user setting: `modelSettings.<canonical model>.autoCompactWindow` for the current model, falling back to the top-level `autoCompactWindow`; each takes `"auto"` or a token count in [100k, 1M], and the per-model key also matches dated, `[1m]`, Bedrock and Vertex spellings of the same model; (3) server-delivered client configuration; (4) experiment configuration; (5) model default (models billed differently above 200k are clamped to 200k; some large-window models default to a smaller window on certain surfaces); (6) the model's advertised context window. A model whose window the client cannot vouch for (for example a model alias that only a custom `ANTHROPIC_BASE_URL` gateway understands) gets a conservative "unknown-model" window so that compaction fires before the server rejects the prompt; `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` turns this off (fixed in 2.1.299: such sessions used to fail near 200k with a failed automatic compaction). *Observed (setting keys and unknown-model enforcement observed in 2.1.304; the 2.1.299 fix: observed (changelog)).*
+- **R5a Subagent window ceiling** (since 2.1.296). An agent definition MAY set `autoCompactWindow` in its frontmatter or in `--agents` JSON. For that agent it acts as a **ceiling** around the R5 chain: if the env override won, it stands; otherwise the window is `min(resolved window, ceiling)`. A subagent can therefore compact earlier than the main thread. *Observed.*
+- **R5b `/autocompact` command.** `/autocompact [auto|<tokens>]` sets how full the context gets before auto-compaction by writing the current model's `modelSettings.<model>.autoCompactWindow` in user settings; `auto` restores the default. It also works non-interactively and from the SDK. *Observed (present in 2.1.299 and 2.1.304; missing from earlier revisions of this spec).*
 - **R6** Thresholds MUST be computed from the effective window (§4.1). *Observed.*
 - **R7** `DISABLE_COMPACT` MUST disable all compaction including manual. `DISABLE_AUTO_COMPACT` or setting `autoCompactEnabled: false` MUST disable only the automatic path. *Observed.*
 - **R8** In remote-worker deployments the threshold MAY be marked "not enforced": the harness waits for the API's prompt-too-long error and routes to reactive compaction; thin clients are told via a state frame that enforcement is off. *Observed.*
@@ -139,17 +142,20 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 - **R11** After 3 consecutive compaction failures, auto-compaction MUST be skipped for the rest of the session. *Observed.*
 - **R12** If the fixed prefix (system prompt + tool definitions) alone exceeds the threshold, the harness MUST record that compaction cannot help, rather than loop. *Observed.*
 - **R13** Thrash breaker: if context refills to the threshold within fewer than 3 turns after a compaction, 3 times in a row, auto-compaction MUST stop and the user MUST be shown an actionable message (a file or tool output is probably too large; read smaller pieces or clear the session). *Observed.*
-- **R14** If the transcript's preferred model has a larger window than the current one and the current state is `blocked`, the harness MAY compact using the larger-window model. *Observed.*
-- **R15** If the auto-permission classifier's own context overflows, the harness MUST force a compaction and inject a high-priority reminder asking the model to re-issue the tool calls that were dropped. *Observed.*
+- **R14** If the transcript's preferred model has a larger window than the current one and the current state is `blocked`, the harness MAY compact using the larger-window model. Since 2.1.301, switching to a model with a smaller window than the conversation needs MUST first summarize the conversation with the *previous* (larger-window) model, and MUST ask before spending usage credits on that summary. When a gateway reports back a model name other than the one asked for, compaction MUST NOT repeat endlessly (fixed in 2.1.301). *Observed (2.1.301 behaviour: observed (changelog); exact trigger not traced).*
+- **R15** If the auto-permission classifier's own context overflows, the harness MUST force a compaction and inject a high-priority reminder asking the model to re-issue the tool calls that were dropped. Since 2.1.302 this also applies when the classifier runs server-side: if the transcript outgrows what the safety classifier accepts, the session is compacted rather than having each checked call refused. *Observed (server-side case: observed (changelog)).*
+- **R15a** Stopping a turn while a compaction is in progress MUST NOT leave the session in a prompt-too-long state (fixed in 2.1.302). *Observed (changelog).*
 
 ### Full compaction
 - **R16** PreCompact hooks MUST run first with trigger `auto|manual`; a hook MAY block compaction or contribute extra instructions, which are merged with any user-supplied `/compact <instructions>`. *Observed.*
 - **R17** The summary request MUST forbid tool use (a text-only preamble plus a closing reminder) and SHOULD be sent as a cache-sharing fork (§4.3). A cold fallback MUST exist. *Observed.*
 - **R18** If the summary call itself overflows, the harness MUST drop the oldest API rounds and retry, up to 3 attempts (§4.4). *Observed.*
-- **R19** The summarizer's reasoning scratch section MUST be stripped from the final summary; the summary section is labelled and wrapped into a continuation message that points to the on-disk transcript path. *Observed.*
+- **R19** The summarizer's reasoning scratch section MUST be stripped from the final summary; the summary section is labelled and wrapped into a continuation message that points to the on-disk transcript path. Since 2.1.304 the continuation message also MUST carry a `<tools-used-before-summary>` element listing the sorted, de-duplicated names of every tool (client and server tools) called before the compaction. The list accumulates across successive compactions by merging the names from the previous summary's element, and the element is always present (empty when no tools were used). The UI renders it as a short "tools called before this summary" line. *Observed.*
 - **R20** For automatic/reactive compaction, the continuation message MUST instruct the model to resume the work directly without asking the user questions, acknowledging the summary or recapping. *Observed (paraphrased).*
 - **R21** After summarizing: snapshot and clear the read-file cache; rebuild post-compaction attachments (§4.5); write a compact boundary row; fire SessionStart hooks with source `compact`; then PostCompact hooks. *Observed.*
 - **R22** The resulting message list MUST be ordered: boundary, summary (flagged as compact summary and transcript-visible only), kept messages, re-injected attachments, hook results. *Observed.*
+- **R22a Preserved-segment integrity** (since 2.1.304). Before a compact boundary is persisted, any preserved-message uuids it lists that are not in the live conversation MUST be pruned, and the preserved segment's head and tail re-pointed to rows that exist, so a resume never references absent rows. Related fixes (2.1.300): resume no longer loses kept messages or the summary after a truncated or retried reply. *Observed (2.1.300 fixes: observed (changelog)).*
+- **R22b Skill listing after compaction.** `/reload-skills` MUST re-send the full skill listing, and is the documented way to get the listing back after compaction (since 2.1.299). After `/rewind`, skills MUST still be listed (fixed in 2.1.301). *Observed (changelog).*
 
 ### Summary content requirements (prompt purpose, not text)
 - **R23** The default summary prompt MUST ask the model to first reason privately, then produce a structured summary covering: the user's primary request and intent; key technical concepts; files and code sections touched (with relevant snippets); errors and how they were fixed; problem-solving state; a complete list of the user's own messages; pending tasks; current work; and an optional next step anchored with direct quotes from the latest exchange to prevent drift. *Observed.*
@@ -161,7 +167,15 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 - **R27** Reactive compaction is used on a real prompt-too-long error, on manual compaction with no custom instructions, or when auto is routed reactively. *Observed.*
 - **R28** Partial compaction ("summarize from here" / "summarize up to here") MUST use a variant prompt that tells the summarizer which portion it covers and where the summary will be placed; an optional user note is appended as context; `preservedSegment` records the kept rows. *Observed.*
 - **R29** Precompute (setting `precomputeCompactionEnabled`): once tokens pass the precompute line, a background fork SHOULD compute the summary in advance, persist it to a sidecar, and swap it in when the threshold is hit, unless the conversation head changed. *Observed; validity rules partly inferred.*
-- **R30** Idle compaction (setting `idleCompaction`): if the last request used a 1-hour cache TTL, the session holds ≥200k tokens (configurable floor ≥100k via `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`) and the prefix is unchanged, a timer SHOULD compact at 90% of the remaining TTL, while the cache is still warm. *Observed.*
+- **R30** Idle compaction (changed in 2.1.299 and 2.1.304). Preconditions: the last request used a 1-hour cache TTL, the session holds ≥200k tokens (configurable floor ≥100k via `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`), and the prefix is unchanged.
+  - **Enablement is server-side.** A remote mode selects off (the code default), log-only, compact-before-expiry, or compact-on-return. Since 2.1.299 it is rolled out in the terminal by default. The `idleCompaction` setting can only **opt out** (`idleCompaction: false`); setting it to true does not turn the feature on.
+  - **Compact before expiry:** a timer SHOULD compact at a fraction of the remaining TTL while the cache is still warm (about 54 minutes into the hour). The fraction is remotely tunable, clamped to [0.5, 0.95], default 0.9.
+  - **Compact on return** (since 2.1.304): instead of compacting on the timer, the summary is precomputed while idle and swapped in when the user returns after the hour. This requires precompute compaction and swap support.
+  - The attempt MUST be refused when the rate-limit status is not allowed, when the timer fired more than 60 s late or the cache is already cold, when the prefix changed, when the TTL is not one hour, when the session is below the floor, or when a newer request has been made.
+  - After either kind, the user sees a notice saying the conversation was compacted while idle (or using a summary written while they were away), which also says how to turn it off with `idleCompaction: false`.
+  - `/config` shows an "Idle compaction" toggle (since 2.1.302), only when the remote mode compacts and the effective value comes from user settings or the default.
+
+  *Observed (2.1.299 rollout: observed (changelog)).*
 
 ### Clearing / context editing
 - **R31** When thinking is enabled, requests SHOULD carry a server context edit that keeps all thinking blocks (explicit policy). *Observed.*
@@ -172,16 +186,19 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 
 ### Transcript storage
 - **R36** `parentUuid` is the previous non-progress row, except that a tool_result row parents to its issuing assistant row, which permits parallel branches. *Observed.*
+- **R36a Request snapshots and media in transcripts.** Since 2.1.300, local transcripts also record each API request's system prompt, tools and parameters, so a shared transcript can reproduce a request exactly; this makes transcripts more sensitive to share. Since 2.1.299, the bytes of @-mentioned PDFs are no longer stored in the transcript. *Observed (changelog; the snapshot rows existed earlier, so this is probably a default change, inferred).*
 - **R37** Metadata rows (title, tag, last-prompt `{leafUuid}`) MUST be re-appended at the file tail so a session picker can read only the first and last 64 KiB. *Observed.*
 - **R38** Transcript GC: after a boundary is followed by a real message, a rewrite MAY be requested; it keeps rows after the last boundary, the preserved segment, any rows referenced as dangling parents, and the latest last-wins metadata. It runs only when the file is ≥5 MiB, with a backstop every 20 MiB appended, doubling up to 160 MiB if a rewrite saves <10%. Local GC MAY be opt-in (`CLAUDE_CODE_TRANSCRIPT_LOCAL_GC`). *Observed.*
 - **R39** Persistence MUST be disabled by `--no-session-persistence`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, or a nested-session marker. *Observed.*
 
 ### Resume / fork / side chats / titles
 - **R40** Leaf selection on load (§4.7). A parent-cycle detector MUST guard the chain walk. *Observed.*
+- **R40a** In a resumed session, the compaction row MUST say where the earlier messages are saved rather than offering to expand history that was not loaded, including in fullscreen mode (since 2.1.301). *Observed (changelog).*
 - **R41** The resume picker MUST hide sidechains, team sessions, daemon sessions, SDK-entrypoint sessions, loop sessions, sessions superseded by a continuation, and same-slug sessions from a different real cwd; preview of first prompt capped at 200 chars. *Observed.*
 - **R42** `--session-id` MUST NOT combine with `--continue`/`--resume` unless `--fork-session` is also passed. A transcript whose session id cannot be adopted silently becomes a fork. *Observed.*
-- **R43** Rewind in a host = resume at an earlier uuid + fork. The host SHOULD keep rewind edges so a rewind can be undone, and MUST inject a reminder telling the model the conversation was rewound and whether files on disk were or were not reverted (advise checking VCS status). *Observed.*
-- **R44** Side chats (`/btw`) MUST fork the main conversation with identical cache-safe parameters, one turn, no transcript write, no cache write, all tools denied, synthetic results for unanswered tool calls, and a reminder that it is a lightweight side agent with no tools that must answer directly without announcing actions. Side Q&A history is kept separately and MAY be promoted to a real branch. *Observed.*
+- **R42a** `--resume` accepts a session ID or a session name. The resume command printed at exit MUST name the session by ID, never by its name, so that pasting it cannot run anything embedded in a name (changed in 2.1.299). *Observed.*
+- **R43** Rewind in a host = resume at an earlier uuid + fork. The host SHOULD keep rewind edges so a rewind can be undone, and MUST inject a reminder telling the model the conversation was rewound and whether files on disk were or were not reverted (advise checking VCS status). Since 2.1.304, rewinding past a point MUST also stop still-running MCP background tasks whose tool call came after the cut, withdraw their pending completion notifications, and drop any queued re-run of the rewound prompt. *Observed.*
+- **R44** Side chats (`/btw`) MUST fork the main conversation with identical cache-safe parameters, one turn, no transcript write, no cache write, all tools denied, synthetic results for unanswered tool calls, and a reminder that it is a lightweight side agent with no tools that must answer directly without announcing actions. Side Q&A history is kept separately and MAY be promoted to a real branch. In non-interactive sessions (since 2.1.299) a side question MUST time out with an error after 11 minutes, MUST be cancelled when the session ends, and a duplicate of an in-flight request MUST be de-duplicated. *Observed.*
 - **R45** AI titles: generated from the last ~1000 chars of user/assistant text (optionally head+tail up to 2000); skip if input <10 chars; structured output `{title}`; ask for a 2–5 word sentence-case noun phrase (no leading verb, no generic "investigation"-style endings). Stored as `ai-title`; manual rename writes `custom-title`. *Observed.*
 
 ### Checkpoints & rewind
@@ -411,6 +428,44 @@ def rewind_files(snapshot, dry_run=False):
     return stats, skipped
 ```
 
+### 4.10 Window resolution with a subagent ceiling (R5, R5a)
+
+```python
+def resolve_window(model, env, settings, server_cfg, experiment, agent=None):
+    if env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"):
+        return clamp(int(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]), 100_000, 1_000_000)   # env wins, even over an agent ceiling
+    per_model = settings.model_settings_for(canonical(model)).get("autoCompactWindow")  # matches dated/[1m]/cloud spellings
+    chosen = first_not_auto(per_model, settings.get("autoCompactWindow"))
+    w = (chosen or server_cfg.window_for(model) or experiment.window_for(model)
+         or model_default_window(model) or advertised_window(model))
+    if not window_known(model) and not env_truthy("CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"):
+        w = min(w, conservative_unknown_model_window())
+    if agent and agent.autoCompactWindow:
+        w = min(w, agent.autoCompactWindow)
+    return w
+```
+
+### 4.11 Idle compaction scheduler (R30)
+
+```python
+def on_idle(session, mode, now):
+    if mode == "off" or setting(session, "idleCompaction") is False: return
+    if not idle_preconditions(session):           # 1h TTL, >= floor tokens, prefix unchanged
+        return
+    if mode == "on_return":
+        session.precompute_summary_in_background()
+        session.on_user_return(after=session.cache_expiry,
+                               action=lambda: swap_in_precomputed(session, notice="summary written while away"))
+        return
+    fire_at = session.last_request_at + clamp(remote_fraction(default=0.9), 0.5, 0.95) * session.ttl
+    def fire():
+        if refusal_reason(session, scheduled=fire_at, now=clock()):   # near limit, >60 s late / cold,
+            return                                                    # prefix changed, not 1h, small, newer request
+        if mode == "log": log_would_compact(session); return
+        compact(session, auto=True); notify_idle_compacted(session, how_to_disable=True)
+    schedule(fire_at, fire)
+```
+
 ---
 
 ## 5. Constants & knobs
@@ -435,15 +490,19 @@ def rewind_files(snapshot, dry_run=False):
 | Idle tool clearing | idle ≥3900 s; keep 5; clear ≥20k; trigger thresholds 3 / 20 tool uses |
 | Micro-compaction | keep 5; min savings 20k |
 | Context hint | target 75k; enable when ≥20k clearable; retry on 422/424 |
-| Idle compaction | 1h TTL; ≥200k tokens (floor 100k); fire at 90% of remaining TTL |
+| Idle compaction | 1h TTL; ≥200k tokens (floor 100k); fire at 90% of remaining TTL (remotely tunable, clamped 0.5–0.95); refuse if timer >60 s late; enabled server-side, opt-out only |
+| Auto-compact window setting | `"auto"` or 100,000–1,000,000 tokens, top-level or per model |
+| Side question timeout (non-interactive) | 11 min (660,000 ms) |
 | Picker window | 64 KiB head/tail |
 | GC | min file 5 MiB; backstop 20 MiB → doubling to 160 MiB if <10% saved |
 | Slug | 200 chars + base-36 hash |
 | Checkpoint cap | 100 snapshots |
 | Retention | 30 days default, min 1 |
-| Env | `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE`, `DISABLE_COMPACT`, `DISABLE_AUTO_COMPACT`, `CLAUDE_CODE_COLD_COMPACT`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, `CLAUDE_CODE_TRANSCRIPT_LOCAL_GC`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` |
-| Settings | `autoCompactEnabled`, per-model auto-compact window, `precomputeCompactionEnabled`, `idleCompaction`, `fileCheckpointingEnabled`, `cleanupPeriodDays`, `desktopSessionCleanupPeriodDays` |
-| Flags | `--no-session-persistence`, `--session-id`, `--continue`, `--resume`, `--resume-session-at`, `--fork-session` |
+| Env | `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE`, `DISABLE_COMPACT`, `DISABLE_AUTO_COMPACT`, `CLAUDE_CODE_COLD_COMPACT`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`, `CLAUDE_CODE_TRANSCRIPT_LOCAL_GC`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING`, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` |
+| Settings | `autoCompactEnabled`, `autoCompactWindow`, `modelSettings.<model>.autoCompactWindow`, `precomputeCompactionEnabled`, `idleCompaction` (opt-out only), `fileCheckpointingEnabled`, `cleanupPeriodDays`, `desktopSessionCleanupPeriodDays` |
+| Flags | `--no-session-persistence`, `--session-id`, `--continue`, `--resume` (ID or name), `--resume-session-at`, `--fork-session` |
+| Agent frontmatter / `--agents` | `autoCompactWindow` (ceiling) |
+| Commands | `/compact`, `/autocompact [auto\|<tokens>]`, `/reload-skills`, `/rewind`, `/btw`, `/config` (Idle compaction row) |
 
 ---
 
@@ -473,6 +532,11 @@ def rewind_files(snapshot, dry_run=False):
 10. **T10 Checkpoint by copy-on-first-touch plus per-prompt snapshots.** Hashed names with versions, null meaning "did not exist", stat-based dedup, a 100-snapshot cap, link/realpath safety on restore, and an explicit reminder to the model when code and conversation diverge.
 11. **T11 Protect user constraints across summaries.** Require a full list of user messages, verbatim carry-over of constraints, and refusal to attribute user-looking text from assistant/tool content to the user; the summary is also an injection boundary.
 12. **T12 Put hooks at every lifecycle edge.** Pre-compaction hooks can block or add instructions; session-start (compact) and post-compaction hooks can re-inject project state.
+13. **T13 Carry a tool ledger through summaries.** Record which tools were already discovered and used, and merge that list forward across compactions, so the agent does not re-search for tools it already loaded and the tool set (and cache prefix) stays stable.
+14. **T14 Let window size be scoped.** Allow the compaction window to be set per model and capped per subagent, with a single command to change or reset it; chatty subagents benefit from compacting earlier than the main thread.
+15. **T15 Precompute while idle, swap on return.** When a long cache TTL is about to lapse during a pause, write the summary in the background and apply it only when the user comes back, so no work is spent on sessions that are never resumed and the user does not wait for summarization.
+16. **T16 Make rewind clean up side effects it can reach.** When rewinding past a point, stop background tasks started after it, withdraw their pending notifications and drop queued re-runs, so the rewound conversation is not disturbed by work from the abandoned branch.
+17. **T17 Ship server-rolled defaults with a local opt-out.** For behaviour enabled by remote rollout, give users a setting that can only turn it off, explain the opt-out in the notice the feature shows, and surface the toggle in the settings UI only where the feature is live.
 
 ---
 
@@ -484,3 +548,7 @@ def rewind_files(snapshot, dry_run=False):
 - Server semantics of the context-hint rejection (422/424) are not visible client-side.
 - Whether todo/task lists have a dedicated re-injection attachment is unconfirmed (probably via task status).
 - Host-side context-recovery/recap features were only glimpsed.
+- Version tags "since 2.1.304" / "changed in 2.1.304" mean new in the 2.1.304 code relative to 2.1.299 with no changelog entry; the change may have shipped in 2.1.300–2.1.303.
+- The exact trigger for summarizing with the previous model on a smaller-window switch (R14), and the remote rollout state of idle compaction modes per account, were not traced.
+- The conservative window applied to unknown models (R5) was not quantified.
+- Whether the per-request transcript snapshots (R36a) are on by default for every session, or only for some entrypoints, is inferred.

@@ -1,6 +1,10 @@
 # 07 — Extensibility surface & host protocol (functional specification)
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
+>
+> Confidence tags: **observed** = seen directly in the analysed product; **inferred** = reasoned from surrounding behaviour; **observed (changelog)** = known only from the official changelog bundled with the product.
+>
+> Reference version: CLI 2.1.304 (first written against 2.1.295; changed items are marked "(changed in 2.1.3xx)" or "(since 2.1.29x)").
 
 ---
 
@@ -133,7 +137,7 @@ conversation_reset, command_lifecycle
 
 `system/init` fields: `cwd`, `tools`, `mcp_servers[{name,status,source}]`, `model`, `permissionMode`, `slash_commands`, `terminal_slash_commands`, `output_style`, `skills`, `plugins`, `plugin_errors`, `agents`, `betas`, `apiKeySource`, `claude_code_version`.
 
-`result` subtypes: `success`, `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`; fields `duration_ms`, `duration_api_ms`, `num_turns`, `stop_reason`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `errors`, `user_message_uuid`, `structured_output`.
+`result` subtypes: `success`, `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`; fields `duration_ms`, `duration_api_ms`, `num_turns`, `stop_reason`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `errors`, `user_message_uuid`, `structured_output`. Also present (in 2.1.299+ and earlier, previously unlisted): `stop_reason: "tool_deferred"` with `deferred_tool_use`, `api_error_status`, `api_error_code`, `api_error_origin`, `ttft_ms`.
 
 `system/*` subtypes include: `status`, `compact_boundary`, `api_retry`, `api_error`, `informational`, `notification`, `hook_started`, `hook_progress`, `hook_response`, `task_started`, `task_updated`, `task_progress`, `task_notification`, `background_tasks_changed`, `session_state_changed`, `permission_denied`, `elicitation_complete`, `commands_changed`, `thinking_tokens`, `files_persisted`, `local_command_output`, `model_fallback`, `turn_preempted`.
 
@@ -165,6 +169,7 @@ Permission modes: `default`, `acceptEdits`, `bypassPermissions` (requires an exp
 - **R5** Skills with `paths` load only when the model touches matching files. *Observed.*
 - **R6** The listing MUST be budgeted (§4.1) and injected as a meta reminder introducing skills available via the Skill tool. *Observed.*
 - **R7** Skill tool validation (§4.2): strip a leading `/`; resolve exact, alias, and `:suffix` matches; on ambiguity list candidates and ask for the full name; otherwise suggest within edit distance 2; if the providing plugin failed to load, say so (not "not installed"); refuse re-invocation of a skill from inside the fork that is already running it (tell the model to just follow the body); enforce `disable-model-invocation`. *Observed.*
+- **R7a** Skill naming hygiene and resolution refinements (since 2.1.299/2.1.301): when the model wrongly adds a hosted-catalog prefix (e.g. `anthropic-skills:`) to a listed name, the unknown-skill error SHOULD suggest the listed name; skills or commands whose file or folder name contains hidden, bidirectional-control, blank-looking, `<` or `>` characters MUST NOT be offered until renamed; slash-command argument completion is capped at the first 64 names, each at most 64 characters. *Observed (changelog).*
 - **R8** Inline execution MUST expand the body into new user/meta messages and return context layers (allowed tools, model, effort) that expire at the next user message. *Observed.*
 - **R9** Fork execution MUST spawn a subagent (sharing file history, marked as skill-spawned), stream its progress, and return final text as `result`; `background: true` returns immediately and reports via notification. *Observed.*
 - **R10** The Skill tool's guidance MUST convey: call it first when a listed skill covers the task; some skills run as subagents; background skills return only an agent name; `/name` from the user is a request to invoke; only listed or user-typed names are valid; built-in CLI commands are not skills; scoped vs unscoped names prefer the most specific scope matching the working files; if the skill's expanded content is already present this turn, follow it rather than re-invoking. *Observed (paraphrased).*
@@ -177,17 +182,20 @@ Permission modes: `default`, `acceptEdits`, `bypassPermissions` (requires an exp
 ### Plugins
 - **R14** Manifest per §2.4. Load errors MUST be reported in `system/init.plugin_errors[]` with an open-set `type` (e.g. path-not-found, manifest-validation-error, dependency-unsatisfied, hook-load-failed); hosts MUST treat unknown types as generic failures. *Observed.*
 - **R15** A plugin skill declaring security-sensitive hook events (PreToolUse, PermissionRequest) at the frontmatter top level instead of under `hooks` MUST be loaded stripped of all hooks and all allowed-tools grants. Plugin-granted allowed-tools MUST pass a policy gate. *Observed.*
+- **R15a** Skill hooks MUST be bounded per source per session: all skills from one source together may register at most **1024 hooks** and **16,384 characters of matcher text**. A skill whose hooks would exceed either bound MUST register **none** of its hooks and receive **none** of its `allowed-tools` grants, and the model MUST be given a notice to pass on to the user explaining that the skill's hooks were not registered (since 2.1.304). *Observed.*
+- **R15b** Plugin and skill housekeeping (since 2.1.300–2.1.304): `--disable-slash-commands` disables all skills and commands; built-in plugins are not shown by `claude plugin list` (they appear under `/plugin` → Installed); turning off a skill synced from the user's account is deferred at load time when local settings have validation warnings. *Observed.*
 
 ### MCP
 - **R16** Managed settings MAY deliver only `http`/`sse` servers with https URLs, no `${VAR}` expansion, and no control characters. *Observed.*
-- **R17** Permission rules accept `mcp__server`, `mcp__server__*`, `mcp__server__tool`; parenthesised content patterns MUST be rejected for MCP rules. *Observed.*
-- **R18** Schema hygiene on listing (§4.3): flatten top-level `oneOf`/`anyOf`; drop individual tools whose schemas the model API would reject (keep the rest of the server); cap descriptions at `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` (default 2048); strip tool-invocation-like markup from descriptions. *Observed.*
+- **R17** Permission rules accept `mcp__server`, `mcp__server__*`, `mcp__server__tool`; parenthesised content patterns MUST be rejected for MCP rules. The `server` part MUST be the server's whole normalized name: `mcp__a` no longer matches servers named `a__b` or `a_`, and deny/ask rules for servers whose names contain `__` now take effect (changed in 2.1.299). *Observed; whole-name matching observed (changelog).*
+- **R18** Schema hygiene on listing (§4.3): flatten top-level `oneOf`/`anyOf`; drop individual tools whose schemas the model API would reject (keep the rest of the server); cap descriptions at `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` (default **4096**, or 16,384 on a first-party path; was 2048); the cap applies to tool descriptions and to server instructions sent up front; Anthropic first-party MCP servers on the Anthropic API host are not cut; strip tool-invocation-like markup from descriptions (changed in 2.1.296/2.1.299). *Observed (default value); scope and first-party exemption observed (changelog).*
+- **R18a** An MCP tool result MAY end the agent's turn through result `_meta`: `_meta["claude/endTurn"] = true` ends the turn after that result (predates 2.1.295, previously unspecified). `_meta["claude/endTurnHonorsStopHooks"] = true` ends the turn **through Stop hooks**, which MAY veto the stop and continue (since 2.1.304). A server-gated variant (default off) cancels the end-turn when a sibling tool call in the same batch errored. *Observed.*
 - **R19** Connection is non-blocking by default (`MCP_CONNECTION_NONBLOCKING`); `alwaysLoad` and discovery-cached servers form a blocking first group; retries back off 500/1500/4000 ms; batch sizes 3 local (`MCP_SERVER_CONNECTION_BATCH_SIZE`), 20 remote (`MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE`). *Observed.*
 - **R20** A first-turn hold policy chooses whether the first turn waits for servers depending on deployment (relay, host wait/no-wait, single-shot, remote worker, coordinator, no tool search, explicit config, lifted), tunable via `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `CLAUDE_CODE_MCP_PREWAIT_SERVERS[_MS]`, `CLAUDE_CODE_MCP_CONNECTOR_PREWAIT_MS`. A discovery cache MAY serve tool lists before a live connect (`MCP_DISCOVERY_CACHE_TTL_S`, `_MAX_STALE_S`, `_STRIKES`). *Observed.*
 - **R21** Timeouts (§4.4): per-call total effectively unbounded; idle (no progress) timeout 30 min stdio / 5 min remote, none for IDE and sdk transports (`CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`); HTTP first-byte budget ≥60 s; auto-background after 120 s (sdk servers may opt out with `disableAutoBackground`). *Observed.*
 - **R22** An interrupted call MUST return a message saying the outcome is unknown and the model should verify before assuming success or retrying. *Observed.*
 - **R23** Output caps per §4.5 with a truncation footer telling the model to paginate/filter if possible, otherwise to tell the user results may be incomplete (footer overridable via `MCP_TRUNCATION_PROMPT_OVERRIDE`). `ENABLE_MCP_LARGE_OUTPUT_FILES` spills large outputs to files. Text-block `_meta` over 65,536 chars is stripped. *Observed.*
-- **R24** Resources are exposed through `ListMcpResourcesTool` (each item has a `server` field) and `ReadMcpResourceTool`. MCP prompts become slash commands. MCP-served skills tell the model how to read supporting files from the server. *Observed.*
+- **R24** Resources are exposed through `ListMcpResourcesTool` (each item has a `server` field) and `ReadMcpResourceTool`. MCP prompts become slash commands. Skills served through the MCP skills extension (`io.modelcontextprotocol/skills`) are **disabled** as of 2.1.304: the client no longer enables that extension, so it MUST NOT be relied on; other paths (e.g. hosted connectors) may still surface `server:skill` names (changed in 2.1.304). *Observed; the remaining paths are inferred.*
 - **R25** Client capabilities: `roots{listChanged}`, `elicitation{form, url}`, optional task-scoped elicitation, the MCP Apps UI extension `io.modelcontextprotocol/ui` (mime `text/html;profile=mcp-app`). Client info names the product. *Observed.*
 - **R26** Elicitation: a server's `elicitation/create` becomes an `elicitation` control request to the host; the host answers `{action: accept|decline|cancel, content}`; without a host handler the answer is `decline`; `Elicitation`/`ElicitationResult` hooks may answer programmatically; URL-mode completion emits `system/elicitation_complete`. *Observed.*
 - **R27** OAuth: discover via well-known authorization-server / OpenID metadata; honour token endpoint auth method; configurable callback port (`MCP_OAUTH_CALLBACK_PORT`) and client metadata URL (`MCP_OAUTH_CLIENT_METADATA_URL`); optional cross-app access; hosts drive it via `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_clear_auth`. *Observed; internals inferred.*
@@ -202,11 +210,15 @@ Permission modes: `default`, `acceptEdits`, `bypassPermissions` (requires an exp
 - **R30** SDK launch: `--output-format stream-json --input-format stream-json --verbose`; a host permission callback adds `--permission-prompt-tool=stdio` (mutually exclusive with naming an MCP tool as prompter). Other flags: `--include-partial-messages`, `--include-hook-events`, `--await-initialize`, `--setting-sources`, `--plugin-dir`, `--json-schema`, `--max-budget-usd`, `--task-budget`, `--resume`, `--resume-session-at`, `--fork-session`, `--managed-settings`, `--tools`, `--thinking-display`. *Observed.*
 - **R31** `priority: "now"` MUST preempt the running turn, backgrounding (not killing) running shells, and emit `system/turn_preempted`. `update_environment_variables` MUST be refused unless the worker accepts env updates. *Observed.*
 - **R32** Control requests and responses are matched by `request_id`; either side may cancel. Direction is enforced: agent-originated subtypes sent by a host MUST be rejected. Default control timeout 75 s; side questions 600 s. *Observed.*
-- **R33** Host → CLI subtypes (groups): core (`interrupt`, `end_session`, `initialize`, `set_permission_mode`, `set_model`, `set_max_thinking_tokens`, `set_cwd`, `set_proactivity_level`, `claim_session`); introspection (`get_status`, `get_context_usage`, `get_session_cost`, `get_usage`, `list_models`, `get_settings`, `get_hooks_listing`, `list_permission_rules`, `get_plan`, `get_workspace_diff`, `export_conversation`); files (`read_file`, `list_directory`, `file_suggestions`, `seed_read_state`, `stage_file`, `rewind_files`, `rewind_conversation`, `fork_conversation`); MCP (`mcp_message`, `mcp_set_servers`, `mcp_status`, `mcp_reconnect`, `mcp_toggle`, `mcp_call`, `mcp_read_resource`, `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_clear_auth`, `set_mcp_permission_mode_override` — tighten-only); reloads (`reload_plugins`, `reload_skills`, `reload_output_styles`, `register_repo_root`, `add_directory`, `apply_flag_settings`, `update_settings`); host-rendered plugin UI (`ui_*`); misc (`side_question`, `submit_feedback`, `message_rated`, `remote_control`, `cancel_async_message`, `stop_task`, `channel_enable`). *Observed.*
-- **R34** CLI → host subtypes: `can_use_tool` (fields `tool_name`, `input`, `permission_suggestions`, `blocked_path`, `decision_reason*`, `classifier_approvable`, `suppress_always_allow_rule`, `default_to_no`, `matched_ask_rule`, `requires_user_interaction`, `tool_kind`, `tool_use_id`, `agent_id`), `hook_callback`, `mcp_message`, `elicitation`, `request_user_dialog`, `oauth_token_refresh`, `host_auth_token_refresh`, and remote-tool legs. *Observed.*
+- **R33** Host → CLI subtypes (groups): core (`interrupt`, `end_session`, `initialize`, `set_permission_mode`, `set_model`, `set_max_thinking_tokens`, `set_cwd`, `set_proactivity_level`, `claim_session`); introspection (`get_status`, `get_context_usage`, `get_session_cost`, `get_usage`, `list_models`, `get_settings`, `get_hooks_listing`, `list_permission_rules`, `get_plan`, `get_workspace_diff`, `export_conversation`); files (`read_file`, `list_directory`, `file_suggestions`, `seed_read_state`, `stage_file`, `rewind_files`, `rewind_conversation`, `fork_conversation`); MCP (`mcp_message`, `mcp_set_servers`, `mcp_status`, `mcp_reconnect`, `mcp_toggle`, `mcp_call` (accepts `result_not_for_model: true` since 2.1.304: the result is returned to the host only, size-capped, and the flag is ignored on lanes that persist unredacted), `mcp_read_resource`, `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_clear_auth`, `set_mcp_permission_mode_override` — tighten-only); reloads (`reload_plugins`, `reload_skills`, `reload_output_styles`, `register_repo_root`, `add_directory`, `apply_flag_settings`, `update_settings`); host-rendered plugin UI (`ui_*`); misc (`side_question`, `submit_feedback`, `message_rated`, `remote_control`, `cancel_async_message`, `stop_task`, `channel_enable`). *Observed.*
+- **R33a** The R33 list is not exhaustive. Further host → CLI subtypes present in 2.1.299 and 2.1.304: `background_tasks`, `get_task_output`, `send_task_message`, `rename_session`, `generate_session_title`, `set_color`, `get_binary_version`, `prefetch_attachments`, `mcp_tasks_changed`, `set_prompt_suggestions_paused`, a family of `get_*_dialog` requests, and `claude_authenticate`. The control set did not otherwise change between 2.1.299 and 2.1.304. *Observed.*
+- **R34** CLI → host subtypes: `can_use_tool` (fields `tool_name`, `input`, `permission_suggestions`, `blocked_path`, `decision_reason*`, `classifier_approvable`, `suppress_always_allow_rule`, `default_to_no`, `matched_ask_rule`, `requires_user_interaction`, `tool_kind`, `tool_use_id`, `agent_id`, and since 2.1.304 `decision_reason_hook_event`, `decision_reason_hook_source`, `decision_reason_hook_plugin_id` when a hook produced the ask), `hook_callback`, `mcp_message`, `elicitation`, `request_user_dialog`, `oauth_token_refresh`, `host_auth_token_refresh`, and remote-tool legs (changed in 2.1.304). *Observed.*
+- **R34a** A `request_user_dialog` MAY be opened as one that a new user prompt closes: if the user sends a new prompt while it is pending, the dialog MUST be cancelled with outcome `moved_on`; such dialogs are subject to park timeouts (since 2.1.304). *Observed.*
 - **R35** Hooks over the wire: `initialize.hooks = {Event: [{matcher?, hookCallbackIds, timeout?}]}`; firing sends `hook_callback{callback_id, input, tool_use_id}` and parses the hook-output schema (`continue`, `decision`, `systemMessage`, `hookSpecificOutput{permissionDecision, updatedInput, additionalContext,…}`). Pending callbacks MUST fail safe if the stream closes; a generation counter MUST retire stale callbacks on re-initialize. *Observed.*
+- **R35a** An `updatedInput` returned by a PreToolUse or PermissionRequest hook (wire or local) MUST be validated like model-produced input: unknown keys are dropped, rewrites of reserved keys are refused, and invalid input denies the call with a message explaining that the model's input was valid but the hook's rewrite was not (since 2.1.300). At most 12 prompt- or agent-type hooks of the same event MAY run concurrently (since 2.1.302). *Observed (validation message); concurrency limit observed (changelog).*
 - **R36** `initialize` request fields: `hooks`, `sdkMcpServers`, `sdkMcpServerConfigs`, `sdkMcpServerManifests`, `jsonSchema`, `systemPrompt`, `appendSystemPrompt`, `systemPromptSnapshot` (record once and reuse verbatim on later requests and resumes), `planModeInstructions`, `appendSubagentSystemPrompt`, `toolAliases` (single-hop rename), `excludeDynamicSections` (move per-user dynamic data out of the cached prompt), `agents`, `title`, `skills` (allowlist), `promptSuggestions`, `agentProgressSummaries`, `forwardSubagentText`, `supportedDialogKinds` (absence ⇒ cannot display ⇒ fail closed), `perTaskStopAffordance`, `rapidFollowupPreempt`, `forwardNestedSubagentToolCalls`, `plugins`, `workspaceTrust{accepted, directory}`. *Observed.*
 - **R37** `initialize` response: `commands`, `agents`, `output_style`, `available_output_styles`, `models`, `account`, `current_model`, `current_permission_mode`, `session_state`, `hooks_applied`, `plugins_applied`, `fast_mode_state`, feedback config, remote-control flags, `capabilities`; on re-initialize also `pending_permission_requests` and `pending_user_dialog_requests` for redelivery. *Observed.*
+- **R37a** `get_context_usage` responses: each row carries a stable `kind` (`used`, `free`, `buffer`, `deferred`); the response adds an `mcp_instructions` breakdown per server; agent entries add `pluginId` and `path` (the latter only when the CLI answers on its own stdio) (since 2.1.304). *Observed.*
 - **R38** `session_state_changed` to `idle` is the authoritative turn-over signal, emitted after any held-back result is flushed. *Observed.*
 - **R39** SDK-hosted MCP servers (§4.7). *Observed.*
 - **R40** A desktop host typically configures: host permission callback and dialog handler with declared dialog kinds; per-task stop affordance; rapid follow-up preempt; file checkpointing on; setting sources user/project/local; partial messages; base hooks; managed settings; token providers; per-task disallowed tools (e.g. no user questions for scheduled tasks); and its own UI-control tools as in-process sdk MCP servers, some marked `alwaysLoad`. *Observed.*
@@ -274,7 +286,8 @@ def register_tools(server, tools):
     for t in tools:
         schema = flatten_top_level_combinators(t.inputSchema)
         if not api_accepts(schema): log_degraded(server, t.name); continue   # drop only this tool
-        desc = strip_invoke_markup(t.description)[:max_desc_len()]           # 2048 default
+        desc = strip_invoke_markup(t.description)
+        if not first_party_anthropic(server): desc = desc[:max_desc_len()]  # 4096 default (2.1.296+)
         name = t.name if (server.type == "sdk" and env("CLAUDE_AGENT_SDK_MCP_NO_PREFIX")) \
                else f"mcp__{normalize(server.name)}__{t.name}"
         out.append(Tool(name, desc, schema))
@@ -304,6 +317,29 @@ async def call_tool(server, tool, args):
         call.on_elapsed(120_000, lambda: move_to_background_task(call))
     try: return cap_output(await call)
     except Interrupted: return unknown_outcome_message()
+
+def after_tool_batch(results, turn):                      # R18a
+    for r in results:
+        meta = r.meta or {}
+        if meta.get("claude/endTurnHonorsStopHooks"):
+            if not run_stop_hooks(turn).veto: turn.end()   # Stop hooks may continue the turn
+        elif meta.get("claude/endTurn"):
+            turn.end()
+```
+
+### 4.4a Skill hook bounds (R15a)
+
+```python
+HOOK_CAP, MATCHER_CHAR_CAP = 1024, 16_384
+def register_skill_hooks(skill, session):
+    used = session.skill_hook_usage[skill.source]          # per source, per session
+    n, chars = count_hooks(skill.hooks), sum(len(m) for m in matchers(skill.hooks))
+    if used.n + n > HOOK_CAP or used.chars + chars > MATCHER_CHAR_CAP:
+        skill.allowed_tools = []                           # grants dropped too
+        notify_model_to_tell_user(skill.name)
+        return
+    used.n += n; used.chars += chars
+    install(skill.hooks)
 ```
 
 ### 4.5 MCP output cap
@@ -408,7 +444,11 @@ def on_line(frame):
 | Description cap in listing | 1536 chars |
 | Skill suggestion edit distance | 2 |
 | Skill / Agent result cap | 100,000 chars |
-| MCP description cap | 2048 (`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`) |
+| MCP description / instructions cap | 4096 default, 16,384 first-party path; was 2048 (`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`; changed in 2.1.296) |
+| Skill hook bounds | 1024 hooks and 16,384 matcher chars per source per session (since 2.1.304) |
+| Concurrent prompt/agent hooks | 12 per event (since 2.1.302) |
+| Slash argument completion | first 64 names, each ≤64 chars (since 2.1.301) |
+| MCP end-turn `_meta` keys | `claude/endTurn`, `claude/endTurnHonorsStopHooks` (since 2.1.304) |
 | MCP connect backoff | 500, 1500, 4000 ms |
 | MCP batch sizes | 3 local, 20 remote |
 | MCP total timeout | `timeout` (≥1000) ?? `MCP_TOOL_TIMEOUT` ?? 1e8 ms, ≤ 2^31−1 |
@@ -452,6 +492,10 @@ def on_line(frame):
 10. **T10 Tunnel in-host tools instead of spawning servers.** In-process MCP servers reached via a message tunnel, with pre-sent handshake manifests to skip a round-trip.
 11. **T11 Give the statusline a rich, stable JSON contract.** Model, workspace, cost, context, rate limits with reset times, cache warmth and miss causes; debounce, schedule refreshes at known change points, gate on trust.
 12. **T12 Make plugin manifests explicit and fenced.** Conventional directories by default but explicit paths disable auto-loading; sha-pinned binaries; allowlisted settings merges; misplaced security hooks are dropped along with any grants; managed MCP limited to https without env expansion.
+13. **T13 Bound extension-registered hooks all-or-nothing.** Cap hook count and matcher size per source; a skill that overflows loses all its hooks and its tool grants together (never a partial set), and the user is told why.
+14. **T14 Let tools end a turn, but keep the user's veto.** A result-level end-turn flag is useful for servers that complete a workflow; route it through Stop hooks so local policy can override, and consider ignoring it when a sibling call failed.
+15. **T15 Validate hook rewrites like model input.** A hook's edited tool input gets the same schema check as model output, drops unknown keys, cannot touch reserved keys, and fails closed with a message that blames the hook, not the model.
+16. **T16 Explain every permission prompt's origin to the host.** When a hook caused an ask, send which event, source and plugin did it so the host UI can attribute the prompt.
 
 ---
 
@@ -465,3 +509,5 @@ def on_line(frame):
 - The full `result` field list and SDK-side partial-message assembly were skimmed.
 - Remote-control transport framing, heartbeat intervals and secret handling were not analysed.
 - The plugin-drawn host UI pane protocol exists (~25 subtypes) but its component model was not examined.
+- (2.1.304) Plugin hooks modules ("mods": spawn, turn and prompt-change hooks, view APIs) are not yet specified here; a future section should cover them.
+- (2.1.304) Whether any path other than the disabled MCP skills extension still surfaces MCP-served skills is inferred from remaining UI text only.

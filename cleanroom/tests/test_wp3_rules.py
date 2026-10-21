@@ -180,3 +180,47 @@ def test_rules_from_settings_keeps_sources_and_drops_invalid():
     assert Rule("Edit", None, "ask", RuleSource.PROJECT) in rules
     assert all(r.tool_name != "mcp__*__x" for r in rules)  # wildcard before server prefix rejected (R10)
     assert len(rules) == 4
+
+
+# ---------------------------------------------------------------- 2.1.299+: MCP whole-name matching (04 R10, 07 R17)
+
+
+class _ServerTool(FakeMcp):
+    def __init__(self, server: str, tool: str) -> None:
+        self.name = f"mcp__{server}__{tool}"  # type: ignore[misc]
+        self.mcp_server_name = server
+
+
+def test_mcp_rules_match_whole_server_name_not_prefix():
+    a_b = _ServerTool("a__b", "t")  # a server whose normalized name contains "__"
+    a_ = _ServerTool("a_", "t")
+    a = _ServerTool("a", "t")
+    for rule_text in ("mcp__a", "mcp__a__*"):
+        assert matches_whole_tool(Rule(rule_text), a)
+        assert not matches_whole_tool(Rule(rule_text), a_b)
+        assert not matches_whole_tool(Rule(rule_text), a_)
+    # the full name now reaches servers containing "__", for deny/ask as well
+    assert matches_whole_tool(Rule("mcp__a__b", None, "deny"), a_b)
+    assert matches_whole_tool(Rule("mcp__a__b__*", None, "ask"), a_b)
+    assert matches_whole_tool(Rule("mcp__a__b__t", None, "allow"), a_b)  # exact tool name
+    # deny/ask wildcards inside the server part still glob the whole name
+    assert matches_whole_tool(Rule("mcp__*", None, "deny"), a_b)
+    assert mcp_rule_matches(Rule("mcp__a"), "mcp__a__t", server="a")
+    assert not mcp_rule_matches(Rule("mcp__a"), "mcp__a__b__t", server="a__b")
+
+
+def test_hook_if_filter_uses_whole_server_name():
+    from harnesslab.hooks.matcher import if_filter_matches
+
+    payload = {"tool_name": "mcp__a__b__t", "tool_input": {}, "mcp_server": {"name": "a__b"}}
+    assert not if_filter_matches("mcp__a", payload, cwd="/")
+    assert if_filter_matches("mcp__a__b", payload, cwd="/")
+
+
+def test_mcp_tool_carries_whole_normalized_server_name():
+    from harnesslab.extensions.mcp import InProcessMcpServer, McpServerConfig, McpToolSpec, register_tools
+
+    spec = McpToolSpec("t", "d", {"type": "object", "properties": {}})
+    tools, _ = register_tools(McpServerConfig("a.b", "sdk"), InProcessMcpServer("a.b", {"t": (spec, lambda _a: [])}))
+    assert tools[0].mcp_server_name == "a_b" and tools[0].name == "mcp__a_b__t"
+    assert matches_whole_tool(Rule("mcp__a_b"), tools[0]) and not matches_whole_tool(Rule("mcp__a"), tools[0])

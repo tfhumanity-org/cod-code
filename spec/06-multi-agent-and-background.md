@@ -1,6 +1,10 @@
 # 06 — Multi-agent & background machinery (functional specification)
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
+>
+> Confidence tags: **observed** = seen directly in the analysed product; **inferred** = reasoned from surrounding behaviour; **observed (changelog)** = known only from the official changelog bundled with the product.
+>
+> Reference version: CLI 2.1.304 (first written against 2.1.295; changed items are marked "(changed in 2.1.3xx)" or "(since 2.1.29x)").
 
 ---
 
@@ -78,7 +82,7 @@ Queued with mode `task-notification`, priority `next`.
 | key | semantics |
 |---|---|
 | `name`, `description` | required. Name must not start with `-`, contain `:`, or exceed a length cap. Escaped newlines in description are unescaped |
-| `tools`, `disallowedTools` | lists; `Agent(a,b)` restricts which agent types this agent may spawn; `mcp__srv` / `mcp__srv__*` match a whole server; `*` or absent = all |
+| `tools`, `disallowedTools` | lists; `Agent(a,b)` restricts which agent types this agent may spawn; `mcp__srv` / `mcp__srv__*` match a whole server, where `srv` must be the server's **whole** normalized name (a prefix no longer matches a server such as `srv__x` or `srv_`; for names containing `__`, write `mcp__<whole name>__*`) (changed in 2.1.299); `*` or absent = all |
 | `model` | `inherit`, alias, or full id |
 | `effort` | level name or integer |
 | `permissionMode` | default, plan, acceptEdits, bypassPermissions, dontAsk, auto, bubble |
@@ -91,6 +95,7 @@ Queued with mode `task-notification`, priority `next`.
 | `isolation` | `worktree` / `remote` |
 | `mcpServers` | agent-scoped servers (reserved names and some transports rejected) |
 | `hooks` | per-agent hooks; a top-level PreToolUse is refused |
+| `autoCompactWindow` | a smaller context window at which this subagent auto-compacts, so it can compact earlier than the main conversation; also accepted in `--agents` JSON (since 2.1.296) |
 | `color`, `cacheTtl`, observer keys | UI, cache TTL, observer pairing |
 
 Collision precedence (later wins): built-in < plugin < user settings < project settings < flag settings < policy settings. Plugins MAY register agents at runtime.
@@ -115,14 +120,15 @@ Durable jobs persist in `.claude/scheduled_tasks.json`; others are session-only.
 ## 3. Behavioural requirements
 
 ### Agent tool & launch
-- **R1** Agents MUST run in the background unless the caller explicitly passes `run_in_background: false` (or a definition/role forces async). *Observed.*
+- **R1** Agents MUST run in the background unless the caller explicitly passes `run_in_background: false` (or a definition/role forces async). This default applies to the main conversation on every surface: the desktop app and VS Code now also always run the main conversation's subagents in the background, matching the terminal (changed in 2.1.302). *Observed; desktop/IDE change observed (changelog).*
+- **R1a** In non-interactive and host-driven surfaces (`-p`, the Agent SDK, desktop, VS Code), an Agent call made **by a subagent** (a nested spawn) SHOULD default to foreground rather than background (since 2.1.302). *Observed (changelog); consistent with the 2.1.304 forced-async gating in R26 but the nested default was not traced in code.*
 - **R2** Launch checks MUST run in the order of §4.1 and each failure MUST produce a model-readable error saying what to do instead (e.g., do the task directly; do not retry). *Observed.*
 - **R3** Nesting depth MUST be capped (default 3; env `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`); at the cap the Agent tool MUST also be removed from the child's tool pool. *Observed.*
 - **R4** Concurrent subagents MUST be capped (default 20; env `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`), except in a session-level large-orchestration mode. *Observed.*
 - **R5** When a budget limit (`maxBudgetUsd`) is exhausted, new agents MUST be refused. *Observed.*
 - **R6** Type resolution MUST honour deny rules of the form `Agent(<type>)` and any `Agent(a,b)` allowlist in the parent's definition; names match case- and format-insensitively; ambiguous and unknown types MUST error with the candidate/available list. *Observed.*
 - **R7** If a definition declares required MCP servers, the launcher MUST wait up to 30 s for them to expose tools, else error. *Observed.*
-- **R8** A plugin spawn hook MAY deny or rewrite (prompt, model, agent type, background). A rewritten spawn MUST be re-evaluated against permission rules; if a deny/ask rule now matches, the spawn MUST fail and tell the model to dispatch directly. *Observed.*
+- **R8** A plugin spawn hook MAY deny or rewrite (prompt, model, agent type, background). A rewritten spawn MUST be re-evaluated against permission rules; if a deny/ask rule now matches, the spawn MUST fail and tell the model to dispatch directly. The same hook now also hears agent resumes and may rewrite a **workflow** agent's `prompt` and `model` (previously it could only refuse workflow agents) (changed in 2.1.300). *Observed; workflow rewrite and resume observed (changelog).*
 - **R9** Model precedence: tool param > definition frontmatter > `CLAUDE_CODE_SUBAGENT_MODEL` > inherit. `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` drops the param. Explore inherits but is capped at a mid/high tier when the parent is a higher family, unless `CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP`. *Observed.*
 - **R10** If another write-capable agent already runs in the same cwd, the child SHOULD be told to edit only necessary files and re-read before changing them, and the parent SHOULD be told to use worktree isolation. *Observed.*
 - **R11** Sync launches MAY auto-background after 120 s if `CLAUDE_AUTO_BACKGROUND_TASKS` is set; a background hint fires after 2 s; the user (or harness) can detach a running sync agent into the background. *Observed.*
@@ -134,21 +140,25 @@ Durable jobs persist in `.claude/scheduled_tasks.json`; others are session-only.
 - **R15** Project instruction files are passed as user context unless `omitClaudeMd` (Explore, Plan, web-fetch agents), which still keep managed instructions. *Observed.*
 - **R16** Non-fork history = copies of persisted attachments + the prompt. Forks receive the parent's full message array. *Observed.*
 - **R17** Tool filtering MUST follow §4.2; if the result is empty while the declared list was non-empty, the spawn MUST be refused. *Observed.*
+- **R17a** An MCP entry in a definition's `tools`/`disallowedTools` (`mcp__srv`, `mcp__srv__*`) MUST match only the server whose whole normalized name equals `srv`; it MUST NOT match by prefix (e.g. `mcp__a` does not cover servers `a__b` or `a_`). Authors of definitions for servers whose names contain `__` write the full name (since 2.1.299). *Observed (changelog).*
 - **R18** Frontmatter skills are preloaded as meta user messages (count-capped). SubagentStart hooks MAY inject context or block. Agent-scoped MCP servers connect per agent. *Observed.*
+- **R18a** A definition MAY set `autoCompactWindow` (frontmatter or `--agents` JSON) to make that subagent auto-compact at a smaller window than the main conversation (since 2.1.296). *Observed (changelog); the key is present in shipped code, semantics from the changelog.*
 - **R19** On reaching `maxTurns`, the loop MUST stop and the notification summary MUST say the agent stopped at its turn limit with a partial result that can be continued. *Observed.*
 - **R20** Permission mode is inherited; frontmatter MAY override but MUST NOT escalate to bypass/acceptEdits/auto unless the session permits; `bubble` routes prompts to the parent; async agents avoid interactive prompts unless bubbling. *Observed.*
+- **R20a** In sessions that have no plan file, only the main conversation MAY request plan approval; a subagent in plan mode MUST instead be told to present its plan in its final message. Forks still cannot exit plan mode (since 2.1.304). *Observed.*
 
 ### Hand-back
 - **R21** The returned text is the last assistant message containing text. On retryable API failures (rate limit, overloaded, server error) in sync mode, the history so far MUST be returned with a clear "partial output recovered" note. *Observed.*
 - **R22** In auto-permission mode, the subagent's transcript SHOULD be classified before hand-off; flagged results are prefixed with a security warning. A `SubagentHandback` tool exists for this mode with outcomes send / flagged / withheld. *Observed.*
-- **R23** Background agents SHOULD get a live 3–5-word present-participle progress summary every 30 s from a one-turn tool-denied fork that does not write cache, skipped when the transcript is unchanged. *Observed.*
+- **R23** Background agents SHOULD get a live 3–5-word present-participle progress summary every 30 s from a one-turn tool-denied fork that does not write cache, skipped when the transcript is unchanged. As of 2.1.304 the cadence is server-configurable (a refresh interval, a cap on summarizer input tokens, and a shorter mode for top-tier models); 30 s should be treated as the default, not a fixed value (changed in 2.1.304). *Observed; the live cadence is inferred to vary.*
 - **R24** Stall watchdog: an async agent with no stream progress for `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS` (default stream-watchdog + 300 s, or 600 s without a watchdog; ≤ 2^31−1) MUST be aborted, but firing MUST be deferred while tool calls are in flight. *Observed.*
 
 ### Built-in agents
 - **R25** Provide: `general-purpose` (all tools; instructed to finish fully without gold-plating and not to re-delegate the whole task); `statusline-setup`; `Explore` and `Plan` (read-only: no Agent, Edit, Write, NotebookEdit, plan-exit tools; inherit model; omit project instructions; Explore emphasises parallel search, Plan ends with a short critical-files list); a web-fetch agent (15 turns, WebFetch only, treats fetched content as untrusted); `claude-code-guide` (small model, `dontAsk`, read/search/web tools, prompt enriched with the user's configured skills/agents/MCP/settings; excluded for SDK entrypoints). Coordinator mode replaces the list with worker agents. Workflow agents use a definition that disallows user messaging, Agent and Workflow (workflow agents cannot spawn agents). *Observed.*
+- **R25a** The workflow-agent prompt MUST make clear that being a computed step without direct user authority is not, on its own, a reason to skip the step: the agent performs its assigned step, and only that step. This addresses agents that skipped work yet reported success (since 2.1.301). *Observed (paraphrased; also in changelog).*
 
 ### Forks
-- **R26** A fork (`subagent_type: "fork"`) uses all tools, 200 max turns, inherited model, `bubble` mode, and an empty own prompt; it MUST reuse the parent's rendered system prompt and byte-identical tools and messages (§4.3). Forking is gated by `CLAUDE_CODE_FORK_SUBAGENT`; when on, all agents run async. *Observed.*
+- **R26** A fork (`subagent_type: "fork"`) uses all tools, 200 max turns, inherited model, `bubble` mode, and an empty own prompt; it MUST reuse the parent's rendered system prompt and byte-identical tools and messages (§4.3). Forks are **on by default** on every surface, including `claude -p`, the Agent SDK, desktop and VS Code; `CLAUDE_CODE_FORK_SUBAGENT=0` (false) turns them off, and a host MAY disable them (the `claude mcp serve` host never offers forks). A server-side switch can also turn them off for non-interactive sessions (default: not off). Forcing **all** agents to run async now applies only when forks were enabled through `CLAUDE_CODE_FORK_SUBAGENT` or the session is interactive; in non-interactive sessions forks are offered but agents are not forced async, and the Agent tool's guidance gains a variant describing forks that may run in the foreground (changed in 2.1.302/2.1.304; previously forks were opt-in for non-interactive sessions and enabling them forced all agents async). *Observed; surface list observed (changelog).*
 - **R27** The fork directive MUST tell the worker: the inherited transcript is reference, not its situation; do not spawn subagents; report once and stop; begin by restating its task in one line. In a worktree it MUST be told to translate parent paths to its worktree root. Recursive and remote forks MUST be refused. *Observed (paraphrased).*
 
 ### Continuation & stop
@@ -159,6 +169,7 @@ Durable jobs persist in `.claude/scheduled_tasks.json`; others are session-only.
 ### Teams (experimental)
 - **R31** Enabled by `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` or `--agent-teams`. Named spawns create teammates in-process or in terminal-multiplexer panes (the latter launches a new CLI process with env passthrough and flags for permission mode, model, effort, settings, plugin dir, MCP config). The roster is flat: teammates cannot spawn teammates, and in-process teammates cannot spawn background agents. *Observed.*
 - **R32** Mailbox per member: a JSON array file under the team directory, written with a lockfile; schema-invalid entries pruned. Protocol messages: shutdown request/response, plan approval request/response (only the lead approves). `team_name` is ignored: one implicit team per session. *Observed.*
+- **R32a** A shutdown-approval response sent via `SendMessage` by a sender that is not a teammate MUST be refused with a clear statement that nothing was sent (since 2.1.304). *Observed.*
 - **R33** Cross-session peers: `ListAgents` lists local, remote-control and cloud sessions; incoming peer messages are wrapped in a cross-session envelope; a one-shot idle notification is available; the prompt MUST warn against laundering permissions across sessions. *Observed.*
 
 ### Workflow tool
@@ -166,14 +177,18 @@ Durable jobs persist in `.claude/scheduled_tasks.json`; others are session-only.
 - **R35** Input: one of `script | name | scriptPath`, plus `args`, `resumeFromRunId` (pattern `wf_` + ≥6 of `[a-z0-9-]`). Every script is persisted under the session directory for editing and re-run. *Observed.*
 - **R36** Scripts MUST begin with a pure-literal `export const meta = {name, description, phases?}`. The runtime exposes `agent`, `parallel`, `pipeline`, `phase`, `log`, `args`, `budget`, and `workflow()` (one nesting level). Wall-clock and randomness sources MUST throw (they break deterministic resume). *Observed.*
 - **R37** `agent(prompt, opts)` options: `label`, `phase`, `schema`, `model`, `effort`, `isolation: 'worktree'`, `agentType`, `disallowedTools`, `bashCommandClamp` (each entry must be a `Bash(...)` pattern), `stallMs`. Malformed narrowing options MUST refuse the spawn rather than run un-narrowed. *Observed.*
+- **R37a** `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` MAY be set to pin all workflow agents to a single model (since 2.1.296). *Observed (changelog); the env name is present in shipped code.*
 - **R38** With `schema`, the agent MUST be given a `StructuredOutput` tool and instructed to call it exactly once; without, its final text is returned verbatim as the value. *Observed.*
 - **R39** Caps: concurrency `min(16, max(2, cpus−2))`; 1000 `agent()` calls per run; a hard token budget from a user directive (e.g. "+500k"); a max item count per `parallel`/`pipeline`. `parallel` and `pipeline` resolve failed items to `null` and never reject. *Observed.*
 - **R40** Resume MUST return journaled results until the first key miss and then run every later call live (longest unchanged prefix). *Observed.*
 - **R41** On usage-limit errors, agents wait for reset and re-run, at most 2 waits per run, with 30–90 s jitter. *Observed.*
+- **R41a** A workflow agent that stalls or loses its reply MUST be restarted up to a per-agent attempt limit, with a run-log line per retry naming the agent's label and the attempt count. When attempts are exhausted the final error MUST distinguish: stalled on every attempt; lost its reply on every attempt; retry requested by the user. Additional outcomes distinguish a stall that followed throttling and a failure after a re-run (since 2.1.304; the retry machinery predates it, only the classification and reporting are new). *Observed.*
 - **R42** Agents sharing a prompt prefix SHOULD be staggered: one leader per prefix key; followers wait up to `CLAUDE_CODE_WORKFLOW_PREFIX_STAGGER_MS` (default 5000) for the leader's first response; the key stays warm 270 s. *Observed; purpose inferred.*
 
 ### Background shells, MCP, detach
-- **R43** Shell `run_in_background` returns an id and an output file path the model may read for interim output; variants exist for manual backgrounding, timeout-to-background, and backgrounding so a newly arrived user message can be delivered. The timeout becomes the background lifetime (default 600,000 ms). *Observed.*
+- **R43** Shell `run_in_background` returns an id and an output file path; variants exist for manual backgrounding, timeout-to-background, and backgrounding so a newly arrived user message can be delivered. The timeout becomes the background lifetime (default 600,000 ms). The result text now has three variants (changed in 2.1.300/2.1.304): (a) interactive sessions: the model is told it will be notified on completion and MUST NOT poll the output file or sleep while waiting; it reads the file only if the user asks or it needs a specific line such as a ready message or port; (b) hosts where background shells are kept outside the session: the model is told it may not hear about completion after its reply and that the command is probably killed shortly afterwards; (c) otherwise, the earlier text allowing interim reads. *Observed (paraphrased); motivation observed (changelog).*
+- **R43a** On session exit, background commands still running 1.5 s after the stop request MUST be force-killed (since 2.1.300). *Observed (changelog).*
+- **R43b** After the user presses Stop, plugin-originated shell commands that would otherwise move to the background MUST end instead (since 2.1.304). *Observed.*
 - **R44** MCP tool calls running past 120 s (`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`) MUST become background tasks that notify on completion. *Observed.*
 - **R45** A foreground tool call MAY be detached when a user message arrives, except when PostToolUse hooks are configured; a ceiling applies. *Observed.*
 
@@ -195,6 +210,9 @@ Durable jobs persist in `.claude/scheduled_tasks.json`; others are session-only.
 - **R54** `EnterWorktree` only when the user (or project instructions/memory) explicitly mentions worktrees. Creates `.claude/worktrees/<name>` on a new branch; base from setting `worktree.baseRef` (`fresh` = remote default branch, default; or `head`); falls back to WorktreeCreate/WorktreeRemove hooks outside git. `path` enters an existing worktree; outside the managed dir this needs approval (it moves the permission root). Name segments `[A-Za-z0-9._-]`, ≤64 chars; existing name is resumed, or reset if fully merged. Refused from a subagent with a pinned cwd. *Observed.*
 - **R55** `ExitWorktree { action: keep | remove, discard_changes? }`: `remove` refuses on uncommitted files or commits ahead of the original HEAD unless `discard_changes`; never removes a worktree entered via `path`; no-op outside an EnterWorktree session. *Observed.*
 - **R56** Agent worktrees (name `agent-<id>`) are removed after the run only if clean and HEAD unchanged; otherwise kept and reported. *Observed.*
+- **R56a** Where enabled (server-gated in 2.1.304), the "commits at stake" check for R55/R56 SHOULD be branch-aware: determine whether the worktree HEAD is on the worktree's own branch, on another branch, on a lookalike branch, or detached, and count commits on the worktree's branch that the other branch lacks, so work is not lost when HEAD has moved (since 2.1.304). *Observed (gated).*
+- **R56b** Quitting MUST NOT silently remove a worktree created by a `WorktreeCreate` hook that may hold unpushed commits; the user is asked first (since 2.1.301). *Observed (changelog).*
+- **R56c** The agent-management delete flow MUST refuse to remove a worktree that may contain nested worktrees (since 2.1.304). *Observed.*
 - **R57** A desktop host MAY maintain a persistent worktree pool with leases and rebinding of donor worktrees, copy git-ignored config (`.claude/settings*.json`, `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`) plus a `.worktreeinclude` overlay, skip heavy directories and runtime files, and support remote worktrees over SSH. *Observed.*
 
 ---
@@ -217,6 +235,8 @@ def launch(ctx, inp):
         and not background_disabled())
     # default_async: coordinator(non-teammate) or forced-async or
     #               (caller not teammate/headless-subagent and run_in_background is not False)
+    # forced-async (2.1.304): forks enabled AND (enabled via env OR session interactive)
+    # nested spawns from a subagent in -p/SDK/desktop/IDE default to foreground (2.1.302, R1a)
     if agent.required_mcp: wait_for_mcp_tools(agent.required_mcp, timeout=30)
     if (hook := plugin_spawn_hook(inp)):
         if hook.deny: raise Refuse(hook.reason)
@@ -257,6 +277,7 @@ def filter_tools(pool, agent, is_async, is_teammate, depth):
     if agent.tools not in (None, ["*"]):
         out = [t for t in out if matches_any(t, agent.tools)]   # supports mcp__srv / mcp__srv__*
     out = [t for t in out if not matches_any(t, agent.disallowedTools or [])]
+    # mcp__srv entries match only a server whose whole normalized name is srv (2.1.299+)
     if not out and agent.tools: raise Refuse("zero tools after filtering")
     return out
 ```
@@ -392,7 +413,7 @@ def after_agent(wt):
 | Required-MCP wait | 30 s |
 | Background hint | 2 s |
 | Sync auto-background | 120 s (`CLAUDE_AUTO_BACKGROUND_TASKS`) |
-| Progress summary interval | 30 s |
+| Progress summary interval | 30 s default; server-configurable since 2.1.304 |
 | Stall timeout | watchdog + 300 s, or 600 s (`CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`) |
 | Fork max turns | 200 |
 | Web-fetch agent max turns | 15 |
@@ -402,6 +423,7 @@ def after_agent(wt):
 | Prefix stagger | 5000 ms; warm 270 s (`CLAUDE_CODE_WORKFLOW_PREFIX_STAGGER_MS`) |
 | Run id pattern | `wf_` + `[a-z0-9-]{6,}` |
 | Background shell lifetime | 600,000 ms default |
+| Background shell force-kill on exit | 1.5 s after stop request (since 2.1.300) |
 | MCP auto-background | 120 s (`CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS`) |
 | Monitor timeout | 300,000 default, 3,600,000 max; bounded 30 min / 10 min |
 | Monitor batching | 200 ms; 500 chars/line; 3000/batch; 1 MiB buffer |
@@ -410,7 +432,8 @@ def after_agent(wt):
 | Cron jitter | recurring frac 0.5 cap 30 min (code default); one-shot ≤90 s early on :00/:30; 15 s cache lead |
 | Wakeup | [60, 3600] s; 285 s window; keepalive 1200 s ×1; heartbeat 1200–1800 s |
 | Worktree names | `[A-Za-z0-9._-]`, ≤64 chars |
-| Other env | `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, `CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP`, `CLAUDE_CODE_FORK_SUBAGENT`, `CLAUDE_CODE_COORDINATOR_MODE`, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` |
+| Other env | `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, `CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP`, `CLAUDE_CODE_FORK_SUBAGENT` (forks default on; `0` disables, since 2.1.302), `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` (since 2.1.296), `CLAUDE_CODE_COORDINATOR_MODE`, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` |
+| Agent frontmatter additions | `autoCompactWindow` (since 2.1.296) |
 | Settings | `worktree.baseRef`, `maxBudgetUsd` |
 
 ---
@@ -443,6 +466,10 @@ def after_agent(wt):
 10. **T10 Unify async sources behind one notification queue.** Agents, shells, monitors, MCP auto-background, cron and wakeups all enqueue the same notification; add source-side flow control (batching, token bucket, auto-kill).
 11. **T11 Isolate parallel writers and clean up conservatively.** Warn on shared-cwd writers, offer worktree isolation, remove only provably clean worktrees you created, and give absolute-path guidance.
 12. **T12 Add watchdogs and partial results.** Stall timeouts deferred during tool calls, and recovered partial output on retryable API errors.
+13. **T13 Make cheap context-sharing the default, but decouple it from forced async.** Once forks are proven, offer them everywhere with a single env opt-out and a host-level kill switch; do not let "forks available" silently change the sync/async default on headless surfaces, and let nested spawns default to foreground where the caller is itself a worker.
+14. **T14 Tell the model how to wait, not just that it can.** Background-shell results should say a notification is coming and forbid polling or sleeping on the output file, with a narrow exception for ready lines; vary the text when the host may stop the command after the turn.
+15. **T15 Classify retry exhaustion precisely.** When a worker is restarted on stall or lost reply, log each retry and make the final error name the actual cause (stall, lost reply, user retry) so the orchestrator and user can act on it.
+16. **T16 Match extension names exactly in rules.** Server-scoped tool patterns should compare the whole normalized server name, never a prefix, so allow/deny entries cannot leak onto similarly named servers.
 
 ---
 
@@ -455,3 +482,4 @@ def after_agent(wt):
 - Remote-isolation agents: only gating and launch were traced, not the permission relay.
 - Cron jitter: code defaults (50%, 30 min cap) differ from user-facing guidance (≈10%, 15 min cap); live values are server-configured.
 - How desktop hosts surface background tasks and teammates was not examined beyond worktree management.
+- (2.1.304) The nested-foreground default (R1a) is known from the changelog only; the progress-summary cadence (R23) and the branch-aware worktree check (R56a) are server-controlled, so live values may differ from defaults.

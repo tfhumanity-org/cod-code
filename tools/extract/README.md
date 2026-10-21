@@ -23,7 +23,7 @@ These scripts refresh the reference for newer builds. They are read-only: they p
   1. Find the Mach-O segment `__BUN` (universal binaries choose the arm64 slice).
   2. Its first u64 is the payload length.
   3. The payload ends with `\n---- Bun! ----\n`. The 32 bytes before the trailer hold `u64 byte_count | u32 modules_off | u32 modules_len | u32 entry_id | …`.
-  4. The module table is fixed-size records (52 bytes in 2.1.236 and 2.1.295; the script detects the size). Each record starts with four `(u32 off, u32 len)` pointers: name, contents, sourcemap, bytecode.
+  4. The module table is fixed-size records (52 bytes in 2.1.236, 2.1.295 and 2.1.304; the script detects the size). Each record starts with four `(u32 off, u32 len)` pointers: name, contents, sourcemap, bytecode.
   5. Names are `/$bunfs/root/<file>`.
   6. Bundled docs come out as `*.md.zst`; decompress them with `zstd -d`.
   7. Native add-ons come out as `*.node`. Analyse them with `otool -L`, `nm -gU`, `xcrun swift-demangle`, `strings`, or a disassembler.

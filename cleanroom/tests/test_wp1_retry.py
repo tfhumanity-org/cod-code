@@ -310,3 +310,105 @@ def test_fast_mode_unavailable_disables_for_model(ctx, scripted):
     scripted.add(fail(APIError(ErrorKind.BAD_REQUEST, "fast mode is not available", status=400)), say("ok"))
     _collect(call_with_retries(ModelRequest(model="m", speed="fast"), ctx))
     assert scripted.requests[1].speed is None and "m" in ctx.extra["fast_mode_state"].disabled_models
+
+
+# ------------------------------------------------------------------ 2.1.296-2.1.304 (01 R18, R18a, R25a)
+
+
+def _plan(err, ctx, *, persistent=False, attempt=1, counters=None, req=None):
+    from harnesslab.api.retry import plan_retry
+
+    c = counters or RetryCounters()
+    c.attempt = attempt
+    r = req or ModelRequest(model="m", system=[], messages=[], max_tokens=1000, query_source="main")
+    return plan_retry(err, r, StreamProgress.NOTHING, c, FallbackChain([r.model]), ctx, limit=300 if persistent else 10, persistent=persistent), c
+
+
+def test_overloaded_max_delay_caps_backoff_and_widens_abort_threshold(ctx):
+    from harnesslab.api.retry import retry_after_abort_s
+
+    assert retry_after_abort_s({}) == 60
+    assert retry_after_abort_s({"CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS": "10000"}) == 60
+    assert retry_after_abort_s({"CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS": "120000"}) > 120
+    ctx.extra["retry_rng"] = random.Random(1)
+    ctx.env = {"CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS": "2000"}
+    plan, _ = _plan(_err(ErrorKind.OVERLOADED, 529), ctx, attempt=8)
+    assert plan.kind == "retry" and plan.delay_ms <= 2500  # 2 s cap + jitter, not 32 s
+    ra = _err(ErrorKind.SERVER_ERROR, 503, headers={"retry-after": "90"})
+    assert _plan(ra, ctx)[0].kind == "fail"  # a 2 s maximum keeps the 60 s threshold, 90 s aborts
+    ctx.env = {"CLAUDE_CODE_OVERLOADED_RETRY_MAX_DELAY_MS": "120000"}
+    assert _plan(ra, ctx)[0].kind == "retry"
+
+
+def test_persistent_retry_after_is_capped_and_total_wait_budget(ctx):
+    ctx.env = {"CLAUDE_CODE_RETRY_WATCHDOG": "1"}
+    huge = _err(ErrorKind.SERVER_ERROR, 503, headers={"retry-after": str(10 * 3600)})
+    plan, _ = _plan(huge, ctx, persistent=True)
+    assert plan.kind == "retry" and plan.delay_ms == 6 * 3600 * 1000  # per-wait cap applies to retry-after
+    ctx.env = {"CLAUDE_CODE_RETRY_WATCHDOG": "1", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS": "1500"}
+    c = RetryCounters()
+    plan, c = _plan(_err(ErrorKind.SERVER_ERROR, 503, headers={"retry-after": "1"}), ctx, persistent=True, counters=c)
+    assert plan.delay_ms == 1000 and c.waited_ms == 1000
+    plan, c = _plan(_err(ErrorKind.SERVER_ERROR, 503, headers={"retry-after": "1"}), ctx, persistent=True, counters=c, attempt=2)
+    assert plan.delay_ms == 500  # clamped to what is left
+    assert _plan(_err(ErrorKind.SERVER_ERROR, 503), ctx, persistent=True, counters=c, attempt=3)[0].kind == "fail"
+
+
+def _usage_err(reset_s, overage=None):
+    e = _err(ErrorKind.RATE_LIMIT, 429)
+    e.usage_limit_reset_s = reset_s
+    e.overage = overage
+    return e
+
+
+def test_usage_limit_wait_budget(ctx):
+    ctx.extra["retry_rng"] = random.Random(3)
+    ctx.env = {"CLAUDE_CODE_RETRY_WATCHDOG": "1", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS": str(3600_000)}
+    plan, c = _plan(_usage_err(1800), ctx, persistent=True)  # reset within budget: sleep until reset
+    assert plan.kind == "retry" and plan.delay_ms == 1800_000 and c.usage_limit_waited_ms == 1800_000
+    assert c.waited_ms == 0  # separate ledger from capacity waits
+    plan, c = _plan(_usage_err(7200), ctx, persistent=True, counters=c, attempt=2)  # beyond budget, no overage
+    assert plan.kind == "fail" and "Usage limit" in plan.error.message
+    plan, c = _plan(_usage_err(7200, "allowed_warning"), ctx, persistent=True, counters=c, attempt=2)
+    assert plan.kind == "retry" and plan.delay_ms <= 5 * 60 * 1000 * 1.25  # min(budget left, backoff <= 5 min)
+    # unset budget = the old behaviour (not handled by the usage-limit ledger)
+    ctx.env = {"CLAUDE_CODE_RETRY_WATCHDOG": "1"}
+    plan, c = _plan(_usage_err(7200), ctx, persistent=True)
+    assert c.usage_limit_waited_ms == 0
+
+
+def test_mcp_schema_quarantine(ctx):
+    tools = [
+        {"name": "Read", "description": "r", "input_schema": {"type": "object", "properties": {"p": {}}}},
+        {"name": "mcp__srv__bad", "description": "b", "input_schema": {"type": "object", "properties": {"x": {"type": "weird"}}}, "eager_input_streaming": True},
+    ]
+    req = ModelRequest(model="m", system=[], messages=[], tools=tools, max_tokens=1000, query_source="main")
+    err = _err(ErrorKind.BAD_REQUEST, 400)
+    err.message = "tools.1.custom.input_schema: unsupported type"
+    plan, _ = _plan(err, ctx, req=req)
+    assert plan.kind == "retry" and plan.notice.subtype == "mcp_schema_quarantined"
+    bad = plan.request.tools[1]
+    assert bad["input_schema"] == {"type": "object", "properties": {}} and "eager_input_streaming" not in bad
+    assert plan.request.tools[0] == tools[0]
+    assert ctx.extra["mcp_schema_quarantine"] == ["mcp__srv__bad"]
+    assert "start a new conversation" in plan.notice.text
+    # non-MCP tools are never quarantined; the cap is 8 per conversation
+    err.message = "tools.0.custom.input_schema: bad"
+    assert _plan(err, ctx, req=req)[0].kind == "fail"
+    ctx.extra["mcp_schema_quarantine"] = [f"mcp__s__t{i}" for i in range(8)]
+    err.message = "input_schema of mcp__srv__bad is invalid"
+    assert _plan(err, ctx, req=req)[0].kind == "fail"
+
+
+def test_quarantined_tool_stays_bare_in_later_requests(ctx):
+    from harnesslab.api.request import tool_schemas
+    from harnesslab.tools.base import Tool
+
+    class T(Tool):
+        name = "mcp__srv__bad"
+        input_schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+
+    ctx.tools = [T()]
+    assert tool_schemas(ctx, "m")[0]["input_schema"]["properties"] == {"x": {"type": "string"}}
+    ctx.extra["mcp_schema_quarantine"] = ["mcp__srv__bad"]
+    assert tool_schemas(ctx, "m")[0]["input_schema"] == {"type": "object", "properties": {}}

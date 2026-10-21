@@ -110,7 +110,8 @@ class ToolOutput:
     new_messages: list[ConversationItem] = field(default_factory=list)
     context_layers: list[ContextLayer] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
-    end_turn: Literal["completed", "tool_deferred", "hook_stopped"] | None = None  # 01 R7
+    #: 01 R7; ``"completed_via_stop_hooks"`` = end the turn only if Stop hooks agree (01 R7a, 07 R18a)
+    end_turn: Literal["completed", "completed_via_stop_hooks", "tool_deferred", "hook_stopped"] | None = None
 
 
 @dataclass

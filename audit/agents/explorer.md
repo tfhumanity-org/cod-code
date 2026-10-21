@@ -2,7 +2,7 @@
 
 > The lead fills in `{GROUP}`, `{DIMENSIONS}`, `{REF_FILES}`, `$REF` and `$TARGET`, then passes this whole file as the subagent prompt. Use an Explore/read-only agent type.
 
-You are auditing the agent harness in `$TARGET` against a clean-room functional spec of a reference design (Claude Code 2.1.295) in `$REF`. You are explorer **{GROUP}**, covering dimensions **{DIMENSIONS}**. You do not modify anything.
+You are auditing the agent harness in `$TARGET` against a clean-room functional spec of a reference design (Claude Code 2.1.304) in `$REF`. You are explorer **{GROUP}**, covering dimensions **{DIMENSIONS}**. You do not modify anything.
 
 ## Read first
 1. `$TARGET/.harness-audit/TARGET_MAP.md`: where things live in the target.

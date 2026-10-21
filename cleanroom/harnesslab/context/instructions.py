@@ -14,15 +14,21 @@ files near touched paths, AGENTS.md per R21a, -> ``nested_memory``; permission-d
 ``withheld_memory``), R21 (``claudeMdExcludes``; ``CLAUDE_CODE_DISABLE_CLAUDE_MDS``),
 R21a (cross-tool ``AGENTS.md``, spec revision 2); takeaway 02#T6.
 
-AGENTS.md (02 R21a). The ``agentsMd`` setting picks one of three modes:
+AGENTS.md (02 R21a). The ``instructionFiles`` setting picks one of four modes
+(the older ``agentsMd`` key is still read as an alias when ``instructionFiles`` is unset):
 
 * ``"claude-md"`` - native files only; AGENTS.md is merely recorded in
   ``ctx.extra["agents_md_detected"]`` (the pre-revision-2 behaviour);
 * ``"claude-md-or-agents-md"`` (default; also used for unknown values) - in each
   directory with neither ``CLAUDE.md`` nor ``.claude/CLAUDE.md``, its AGENTS.md
-  is loaded in their place;
+  files are loaded in their place;
 * ``"claude-md-and-agents-md"`` - both are loaded; AGENTS.md sits just before the
-  directory's native files (so the native file, coming later, wins conflicts).
+  directory's native files (so the native file, coming later, wins conflicts);
+* ``"managed-only"`` - User, Project and Local files (top-level, conditional rules
+  and nested) are dropped entirely; only Managed content and auto-memory remain.
+
+Both ``AGENTS.md`` and ``.claude/AGENTS.md`` are discovery locations (in that order,
+mirroring ``CLAUDE.md`` / ``.claude/CLAUDE.md``).
 
 A loaded AGENTS.md is an ordinary ``Project`` file: same root->cwd walk, worktree
 skip, ``--add-dir`` handling, provenance label, ``@imports``, size limits,
@@ -79,12 +85,15 @@ TEXT_EXTENSIONS = frozenset(
 INSTRUCTION_NAMES = ("CLAUDE.md", ".claude/CLAUDE.md")
 LOCAL_NAME = "CLAUDE.local.md"
 AGENTS_NAME = "AGENTS.md"
+AGENTS_NAMES = (AGENTS_NAME, ".claude/AGENTS.md")
 
-AGENTS_MD_SETTING = "agentsMd"
+INSTRUCTION_FILES_SETTING = "instructionFiles"
+AGENTS_MD_SETTING = "agentsMd"  # legacy alias, read only when ``instructionFiles`` is unset
 AGENTS_MODE_NATIVE = "claude-md"
 AGENTS_MODE_OR = "claude-md-or-agents-md"
 AGENTS_MODE_BOTH = "claude-md-and-agents-md"
-AGENTS_MODES = (AGENTS_MODE_NATIVE, AGENTS_MODE_OR, AGENTS_MODE_BOTH)
+AGENTS_MODE_MANAGED_ONLY = "managed-only"
+AGENTS_MODES = (AGENTS_MODE_NATIVE, AGENTS_MODE_OR, AGENTS_MODE_BOTH, AGENTS_MODE_MANAGED_ONLY)
 DEFAULT_AGENTS_MODE = AGENTS_MODE_OR
 
 InstructionType = Literal["Managed", "User", "Project", "Local", "AutoMem"]
@@ -296,19 +305,35 @@ def _path_chain(root: Path, cwd: Path) -> list[Path]:
 
 
 def agents_md_mode(ctx: SessionContext) -> str:
-    """02 R21a: the ``agentsMd`` setting; unknown or missing values mean the default."""
-    v = ctx.settings.get(AGENTS_MD_SETTING)
+    """02 R21a: the ``instructionFiles`` setting (legacy alias ``agentsMd``);
+    unknown or missing values mean the default."""
+    v = ctx.settings.get(INSTRUCTION_FILES_SETTING)
+    if v is None:
+        v = ctx.settings.get(AGENTS_MD_SETTING)
     return v if v in AGENTS_MODES else DEFAULT_AGENTS_MODE
+
+
+def managed_only(ctx: SessionContext) -> bool:
+    """02 R21a ``managed-only``: repository and user instruction files are ignored (02#T13)."""
+    return agents_md_mode(ctx) == AGENTS_MODE_MANAGED_ONLY
 
 
 def _native_names_for(d: Path, mode: str) -> list[str]:
     """The top-of-directory instruction files to load from ``d``, in order (R15 + R21a)."""
+    if mode == AGENTS_MODE_MANAGED_ONLY:
+        return []
     native = [n for n in INSTRUCTION_NAMES if (d / n).is_file()]
-    if mode == AGENTS_MODE_NATIVE or not (d / AGENTS_NAME).is_file():
+    agents = [n for n in AGENTS_NAMES if (d / n).is_file()]
+    if mode == AGENTS_MODE_NATIVE or not agents:
         return native
     if mode == AGENTS_MODE_BOTH:
-        return [AGENTS_NAME, *native]
-    return native or [AGENTS_NAME]  # "or": AGENTS.md stands in only when no native file exists
+        return [*agents, *native]
+    return native or agents  # "or": AGENTS.md stands in only when no native file exists
+
+
+def _owning_dir(p: Path) -> Path:
+    """The directory an instruction file belongs to (``d/.claude/X.md`` -> ``d``)."""
+    return p.parent.parent if p.parent.name == ".claude" else p.parent
 
 
 def _project_files(
@@ -372,29 +397,34 @@ def discover_instruction_files(ctx: SessionContext, *, home: Path | None = None,
     if managed is not None:
         files += [r for r in _load_rules(managed / ".claude" / "rules", "Managed", warnings) if not r.conditional_globs]
 
+    mode = agents_md_mode(ctx)
+    keep_user_files = mode != AGENTS_MODE_MANAGED_ONLY  # R21a managed-only
+
     # 2. User
-    f = _load_file(home / ".claude" / "CLAUDE.md", "User", warnings)
+    f = _load_file(home / ".claude" / "CLAUDE.md", "User", warnings) if keep_user_files else None
     if f:
         files.append(f)
-    files += [r for r in _load_rules(home / ".claude" / "rules", "User", warnings) if not r.conditional_globs]
+    if keep_user_files:
+        files += [r for r in _load_rules(home / ".claude" / "rules", "User", warnings) if not r.conditional_globs]
 
     # 3. Project + Local, root -> cwd
     cwd = Path(ctx.cwd)
     root = Path(ctx.extra.get("instructions_root") or cwd.anchor)
     wt = _worktree_roots(cwd)
-    mode = agents_md_mode(ctx)
     agents_md: list[str] = []
     for d in _path_chain(root, cwd):
         if wt is not None:
             wt_root, main_root = wt
             if _inside(d, main_root) and not _inside(d, wt_root):
                 continue  # inside the main checkout but outside this worktree
-        files += _project_files(d, warnings, mode=mode)
-        if (d / AGENTS_NAME).is_file():
-            agents_md.append(str(d / AGENTS_NAME))  # detection record kept in every mode (R21/R21a)
+        if keep_user_files:
+            files += _project_files(d, warnings, mode=mode)
+        for name in AGENTS_NAMES:
+            if (d / name).is_file():
+                agents_md.append(str(d / name))  # detection record kept in every mode (R21/R21a)
 
     # 4. --add-dir (opt-in)
-    if env_truthy(ctx.env, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"):
+    if keep_user_files and env_truthy(ctx.env, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"):
         for d in ctx.additional_dirs:
             files += _project_files(Path(d), warnings, mode=mode)
 
@@ -440,7 +470,7 @@ def _drop_duplicate_agents_md(files: list[InstructionFile]) -> list[InstructionF
             seen_paths = {os.path.realpath(x.path) for g in out for x in g.flatten()}
             seen_text = {_norm(x.content) for g in out for x in g.flatten()}
             for g in files[i + 1 :]:  # in both mode the directory's native files follow it
-                if _same_dir_native(g, f.path.parent):
+                if _same_dir_native(g, _owning_dir(f.path)):
                     seen_paths |= {os.path.realpath(x.path) for x in g.flatten()}
                     seen_text |= {_norm(x.content) for x in g.flatten()}
             if os.path.realpath(f.path) in seen_paths or _norm(f.content) in seen_text:
@@ -466,6 +496,8 @@ def conditional_rules(ctx: SessionContext) -> list[InstructionFile]:
     managed = ctx.extra.get("managed_dir")
     if managed:
         out += _load_rules(Path(managed) / ".claude" / "rules", "Managed", warnings)
+    if managed_only(ctx):  # 02 R21a: only managed rules remain
+        return [r for r in out if r.conditional_globs]
     out += _load_rules(home / ".claude" / "rules", "User", warnings)
     cwd = Path(ctx.cwd)
     root = Path(ctx.extra.get("instructions_root") or cwd.anchor)
@@ -557,7 +589,7 @@ def nested_memory_attachments(ctx: SessionContext, touched: list[str]) -> list[A
         # walk from the file's directory up to (not including) cwd; root-most first
         dirs = []
         d = tp.parent
-        while d != cwd and cwd in d.parents:
+        while mode != AGENTS_MODE_MANAGED_ONLY and d != cwd and cwd in d.parents:  # R21a: managed rules only
             dirs.append(d)
             d = d.parent
         for d in reversed(dirs):
@@ -600,7 +632,7 @@ def nested_memory_attachments(ctx: SessionContext, touched: list[str]) -> list[A
 
 def _agents_md_duplicates_native(p: Path, body: str) -> bool:
     for n in INSTRUCTION_NAMES:
-        q = p.parent / n
+        q = _owning_dir(p) / n
         if not q.is_file():
             continue
         if os.path.realpath(q) == os.path.realpath(p):

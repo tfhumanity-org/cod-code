@@ -26,6 +26,12 @@ Design choices (spec silent)
   staleness recovery (``ledger.was_full_read``), but does not block editing -
   otherwise files too large for one read could never be edited.
 * Dedup kill switch: ``CLAUDE_CODE_DISABLE_READ_DEDUP``.
+* 03 R49a ``allow_large`` (since 2.1.296): the 256 KiB whole-file cap, the token cap
+  (no auto-pagination, no over-cap range error) and the 2000-line default page are
+  bypassed; the only bound is the room left in the context window, taken as
+  ``ctx.extra["context_window"]`` (default 200k) minus the tokens of
+  ``ctx.extra["current_items"]`` (the exact upper bound is not specified). It is part
+  of the dedup identity together with ``file_path``/``offset``/``limit``.
 * Images larger than 2000 px are passed through unchanged (no resizing in the
   stdlib) with a note; only the 5 MiB base64 cap is enforced.
 """
@@ -224,6 +230,7 @@ class ReadTool(Tool):
             "offset": {"type": "integer", "minimum": 1},
             "limit": {"type": "integer", "minimum": 1},
             "pages": {"type": "string"},
+            "allow_large": {"type": "boolean"},
         },
         "required": ["file_path"],
         "additionalProperties": False,
@@ -242,7 +249,8 @@ class ReadTool(Tool):
             f"By default up to {DEFAULT_LINES} lines are returned; use offset/limit for large files. "
             "Images are returned visually; .ipynb notebooks as cells with outputs. Don't re-read a file "
             "you just edited - the edit result already tells you its state. Read several files in "
-            "parallel when you need them."
+            "parallel when you need them. Set allow_large only when you genuinely need a large file "
+            "(or range) in one piece; otherwise page through it with offset/limit or search it."
         )
         if lean:
             return lean_text
@@ -311,7 +319,7 @@ class ReadTool(Tool):
 
         ledger = ctx.ledger
         if ledger is not None and not env_truthy(ctx.env, "CLAUDE_CODE_DISABLE_READ_DEDUP"):
-            stub = ledger.read_dedup(path, offset, limit)
+            stub = ledger.read_dedup(path, offset, limit, bool(input.get("allow_large")))
             if stub == "unchanged":
                 return ToolOutput(
                     data=(
@@ -355,7 +363,7 @@ class ReadTool(Tool):
             if ledger is not None:
                 ledger.record_read(path, tf.text, offset=None, limit=None, partial=False)
             return ToolOutput(data=body)
-        return self._read_text(path, offset, limit, call_ctx)
+        return self._read_text(path, offset, limit, call_ctx, allow_large=bool(input.get("allow_large")))
 
     def _read_image(self, path: str, media: str) -> ToolOutput:
         with open(path, "rb") as f:
@@ -379,10 +387,14 @@ class ReadTool(Tool):
         note += ")."
         return ToolOutput(data={"type": "image", "path": path, "media_type": media}, blocks=[ImageBlock(media, b64), TextBlock(note)])
 
-    def _read_text(self, path: str, offset: int | None, limit: int | None, call_ctx: ToolCallContext) -> ToolOutput:
+    def _read_text(
+        self, path: str, offset: int | None, limit: int | None, call_ctx: ToolCallContext, *, allow_large: bool = False
+    ) -> ToolOutput:
         ctx = call_ctx.session
         explicit = offset is not None or limit is not None
         size = os.path.getsize(path)
+        if allow_large:
+            return self._read_large(path, offset, limit, call_ctx)
         if size > MAX_BYTES and not explicit:
             return ToolOutput(
                 data=(
@@ -448,3 +460,36 @@ class ReadTool(Tool):
         if ledger is not None:
             ledger.record_read(path, tf.text, offset=offset, limit=limit, partial=partial, hit_limit=hit_limit)
         return ToolOutput(data=body + note)
+
+    def _read_large(self, path: str, offset: int | None, limit: int | None, call_ctx: ToolCallContext) -> ToolOutput:
+        """03 R49a: the whole file (or range) in one call, bounded only by the context room."""
+        from harnesslab.tokens import context_tokens
+
+        ctx = call_ctx.session
+        try:
+            tf = read_text_file(path)
+        except UnicodeDecodeError:
+            return ToolOutput(
+                data=f"{path} does not look like a text file (it is not valid UTF-8/UTF-16). It cannot be read as text.",
+                is_error=True,
+            )
+        lines = split_lines(tf.text)
+        start = offset or 1
+        if lines and start > len(lines):
+            return ToolOutput(data=wrap_system_reminder(f"Warning: {path} has only {len(lines)} lines, so offset {start} is past the end of the file."))
+        sel = lines[start - 1 : (start - 1 + limit) if limit else None]
+        body = format_numbered(sel, start) if sel else ""
+        window = int(ctx.extra.get("context_window") or 200_000)
+        room = window - context_tokens(list(ctx.extra.get("current_items") or []))
+        need = estimate_text_tokens(body)
+        if need > room:
+            return ToolOutput(
+                data=(
+                    f"Even with allow_large, {path} (about {need} tokens) does not fit in the remaining context "
+                    f"(about {max(room, 0)} tokens). Read a smaller range with offset/limit, or use Grep."
+                ),
+                is_error=True,
+            )
+        if ctx.ledger is not None:
+            ctx.ledger.record_read(path, tf.text, offset=offset, limit=limit, partial=False, allow_large=True)
+        return ToolOutput(data=body if body else wrap_system_reminder(f"Warning: {path} exists but is empty."))

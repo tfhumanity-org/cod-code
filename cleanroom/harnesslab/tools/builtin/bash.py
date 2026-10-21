@@ -153,7 +153,7 @@ class BashTool(Tool):
         from harnesslab.permissions.bash_safety import check_bash
 
         home = ctx.env.get("HOME") or os.path.expanduser("~")
-        return check_bash(str(input["command"]), ctx.permissions, cwd=str(ctx.cwd), home=home)
+        return check_bash(str(input["command"]), ctx.permissions, cwd=str(ctx.cwd), home=home, env=dict(ctx.env))
 
     # ------------------------------------------------------------------ call
     def _runner(self, call_ctx: ToolCallContext) -> ShellRunner:

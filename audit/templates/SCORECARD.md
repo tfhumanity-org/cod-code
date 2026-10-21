@@ -1,5 +1,5 @@
 # Harness scorecard
-Target: <name @ sha> · Intent: <…> · Reference: Claude Code 2.1.295 (cod-code @ <sha>)
+Target: <name @ sha> · Intent: <…> · Reference: Claude Code 2.1.304 (cod-code @ <sha>)
 
 | Dim | Name | Score (0–3/N/A) | Top gap (ref) | Severity | Findings |
 |---|---|---|---|---|---|
