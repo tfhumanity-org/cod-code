@@ -2,7 +2,7 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 >
-> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section.
+> Reference version: desktop app 4.29.0, bundling CLI 2.1.309 (first written against desktop 2.31226.1 / CLI 2.1.295; previously refreshed against desktop 3.1623.0 / CLI 2.1.304). Changed items are marked "(changed in desktop 3.x)", "(changed by desktop 4.29.0)" or "(changed in 2.1.30x)"; new items carry suffix IDs or are appended at the end of their section. "Changed by desktop 4.29.0" means absent from the 3.1623.0 spec and present in 4.29.0; the change may have landed anywhere in the later 3.x line.
 
 ---
 
@@ -139,7 +139,7 @@ Delivered sets are persisted so restarts never re-notify.
 
 ### 2.9 Host tool roster (changed in desktop 3.x)
 
-Every tool below was present in the bundle and live in the reference session. Confidence: observed.
+Every tool below was present in the bundle and live in the reference session. Confidence: observed. *(desktop 4.29.0: re-verified; the roster and per-server counts are unchanged.)*
 
 | Server | Tools | Notes |
 |---|---|---|
@@ -220,6 +220,7 @@ Required fragment contents (paraphrased purpose; wording is the implementer's):
 
 - **R5.1** The host SHOULD warm an existing session's engine before the user types, guarded by: a crash-loop guard with backoff/park, remote-connect backoff, unattended policy for remote hosts, transcript-exists check (else mark transcript unavailable), and a start mutex.
 - **R5.2** The host SHOULD pre-boot one generic spare engine for "new session" in a dedicated data dir. Claim MUST succeed only if the options fingerprint (engine version, skills fingerprint, additional dirs, …) matches exactly; otherwise cold-start and record which field differed. Spares are never used for cloud, remote, agent, scheduled, spawned or worktree sessions, and MUST acquire a slot from a global engine-process governor (concurrency cap; subscribes to OS memory pressure).
+- **R5.3 Engine process governor (changed by desktop 4.29.0).** The host MUST cap live engine processes at max(6, ⌊installed RAM / 3 GiB⌋). When the cap is reached, or when the OS reports memory pressure at warning or critical level, it pauses the least-recently-used **idle** session (idle for at least 60 s); a paused session resumes cold. A session MUST NOT be paused while it has a running turn, a running agent, live scheduled jobs or loop wake-ups, is stopping, or is linked to a connected remote client. Unattended sessions are also paused after 15 min idle; the idle timeout for attended sessions comes from remote configuration (0 = never). The cap and eviction are ungated. Confidence: observed.
 
 ### 3.6 Rewind, forks, side chats
 
@@ -239,14 +240,20 @@ Required fragment contents (paraphrased purpose; wording is the implementer's):
 ### 3.8 Worktrees
 
 - **R8.1 Lazy worktree.** Session starts in the user's checkout; the prompt says edits require entering a worktree first and that this is enforced. On the engine's worktree-create hook the host provides a tree: prepared → pooled → freshly created. After a process restart the model is told it had moved into a given worktree earlier.
+- **R8.1a Two-stage checkout (changed by desktop 4.29.0).** The deferred checkout after `git worktree add --no-checkout` (00 R6) MUST run in two stages. Stage 1 checks out only HEAD's top-level bootstrap entries and verifies the tree is at the expected commit; a mismatch MUST fail worktree creation with a reason. Stage 2 is a queued full checkout that excludes `.claude/` (the overlay, R8.3, handles that). On real repositories stage 1 took about 60 ms and stage 2 about 300 ms. Confidence: observed.
+- **R8.1b Dependency seeding (changed by desktop 4.29.0).** After the checkout is ready, the host SHOULD seed `node_modules` from the source checkout into the new worktree, including per-workspace `node_modules` folders and Yarn's install-state file. It MUST do so only when every lockfile present (yarn, npm, shrinkwrap, pnpm, bun) is byte-identical between the source checkout and the worktree's HEAD, the destination does not exist, and the destination is gitignored. Copying uses OS copy-on-write cloning, staged in an app-data folder. The outcome is recorded as seeded or as skipped with a reason (no lockfile, lockfile mismatch, not ignored, no native cloning, destination exists). Behind a kill switch that is on by default. Confidence: observed.
+- **R8.1c LFS hydration (changed by desktop 4.29.0).** New worktrees of Git LFS repositories SHOULD restore LFS objects from the local LFS store. Every restored file MUST be re-hashed against its pointer, and any mismatch MUST be put back to the pointer. Hydration is skipped when there is no local store, and a tree whose hydration did not complete is not used. Behind a kill switch that is on by default. Confidence: observed.
 - **R8.2 Pool.** Worktrees of archived sessions are parked with a fingerprint and re-leased to new sessions of the same repo only if the fingerprint still matches. Reap beyond a per-repo-group maximum or after a configured age. Eligible for reaping only if unleased (or session archived), not pinned, not running, not remote, older than 5 min. ≤2 concurrent destructive ops, 1 h slot watchdog, sweep every 30 min. *(changed in desktop 3.x)* Defaults are now known: at most 3 warm worktrees per repo group, reaped after 24 h. The pool itself is still behind a default-off gate, so its launch status is unconfirmed. Confidence: observed (defaults); gated.
 - **R8.3** New trees MUST receive overlays listed in `.worktreeinclude` plus `CLAUDE.md`, `.mcp.json`, `.claude/settings*.json`. *(changed in desktop 3.x)* The overlay now copies:
   - all untracked contents of `.claude/` except its `worktrees/` subfolder (broadened from settings files only);
   - the gitignored root files `CLAUDE.md`, `CLAUDE.local.md` (new) and `.mcp.json`, when `.worktreeinclude` patterns match them.
 
   `.worktreeinclude` is capped at 256 patterns, each ≤1024 bytes and ≤32 path segments; excess patterns MUST be dropped with a log entry. When a worktree is relocated, `.claude/` and `.worktreeinclude` files are copied fresh. Confidence: observed (caps); inferred (exact matching rules for the root files).
+
+  *(changed by desktop 4.29.0)* The overlay copier MUST skip a fixed set of heavy cache directories: `.next`, `.nuxt`, `.turbo`, `.cache`, `.yarn`, `.pnpm-store`, `.venv`, `.tox`, `.gradle`, `.terraform`, `.dart_tool`, `.parcel-cache`, `.svelte-kit`, `.angular`. It also has per-file and total size caps of roughly 1 MB and 4 MB. Confidence: observed (skip list); inferred (exact cap semantics).
 - **R8.4** Base sync runs on the host, outside the agent sandbox, so protected paths can be merged.
 - **R8.5 Archive keeps dirty worktrees (changed in desktop 3.x).** Archiving a session removes its worktree by default. If the worktree has uncommitted changes it MUST be kept instead; kept worktrees appear in storage usage and can be deleted with `discard_kept_worktree`. Unarchiving re-acquires a worktree. Confidence: observed.
+- **R8.5a Tombstoned removal (changed by desktop 4.29.0).** Removing a worktree MUST first rename its directory to a hidden tombstone sibling, then delete it later in a background cleanup service with retries and backoff. The cleaner MUST leave alone any live worktree or repository root it finds inside, and anything whose identity changed after it was tombstoned. Pending tombstones are persisted, so deletion resumes after a restart. Confidence: observed.
 - **R8.6 Recycled worktree recovery (changed in desktop 3.x).** If a session's worktree was recycled, the host moves the session to a fresh worktree on the same branch and tells the model that old absolute paths no longer exist. Confidence: observed.
 
 ### 3.9 Side sessions and wake-ups
@@ -292,6 +299,9 @@ All requirements in this section are new in desktop 3.x.
 - **R12.5 Keep-awake.** Each running turn keeps the machine awake by default (subject to the battery setting). `request_keep_awake` extends this until turn end or until the session is idle, e.g. for waits on CI or builds; in default permission mode one approval per session covers later requests. Confidence: observed.
 - **R12.6 Session management guards.** Session deletion and permission-mode changes made through tools MUST always raise a card, even where other tools would be auto-allowed (treated like force-ask). Confidence: observed.
 - **R12.7 CI monitor additions.** The poller (§3.10) is now merge-queue aware (a "queued" state; the queue's method overrides the requested merge method). PRs inherited by forked sessions MUST NOT be auto-fixed. Auto-fix covers GitHub only. The wake text forbids handing the work to a PR-babysitting skill. Auto-merge and auto-archive switches appear in the PR popover. Confidence: observed.
+- **R12.8 Desktop-stopped background commands (changed in 2.1.305–2.1.307).** When the desktop app stops a background command itself (for example while archiving an idle session), the model MUST NOT be told that the user stopped it; the notice instead names the command's output file. Confidence: observed (changelog).
+- **R12.9 Mounted plugins under managed-only rules (changed in 2.1.305–2.1.307).** Plugins that the desktop app mounts by path MUST NOT keep their `allowed-tools` grants when managed settings set `allowManagedPermissionRulesOnly`. Confidence: observed (changelog).
+- **R12.10 Model switch wait (changed in 2.1.305–2.1.307).** The SDK's model-change call waits up to 15 s for confirmation, so desktop model switches no longer fail when confirmation is slow. Confidence: observed (changelog).
 
 ---
 
@@ -504,6 +514,11 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 | Worktree cleanup inactivity choices | 30 / 60 / 90 days |
 | Auto-archive defaults | on PR close: off; inactive days: 0 (off) |
 | Keep-awake defaults | while working: on; on battery: on |
+| Engine process cap | max(6, ⌊RAM / 3 GiB⌋) (changed by desktop 4.29.0) |
+| Idle before eviction / unattended idle pause | ≥60 s / 15 min (changed by desktop 4.29.0) |
+| Overlay size caps | ~1 MB per file / ~4 MB total (changed by desktop 4.29.0; semantics inferred) |
+| Two-stage checkout timings (observed) | ~60 ms / ~300 ms |
+| SDK model-change wait | 15 s (changed in 2.1.305–2.1.307) |
 
 ---
 
@@ -537,6 +552,8 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 13. **T13 — Expose the whole GUI as tools, but fence the dangerous ones.** Sidebar, panes, split view, storage and PR controls can all be model-callable; destructive or trust-changing actions (delete, permission mode, discarding work, auto-merge) are always carded, and security settings are never settable from chat.
 14. **T14 — Automatic archiving needs explicit holds.** Archive only on opt-in, and hold while a turn runs, work would be lost, the user is looking, or the user recently restored the session; keep dirty worktrees rather than deleting them.
 15. **T15 — Overlay local agent config into new worktrees, with caps.** Copy untracked agent config and local memory files into fresh trees, and bound the include-pattern file so a bad pattern list cannot stall creation.
+16. **T16 — Govern engine processes by memory, evict only idle work.** Cap live agent processes by installed RAM, react to OS memory pressure, and pause only least-recently-used idle sessions; never pause anything with a running turn, agent, scheduled job or connected remote client. *(desktop 4.29.0)*
+17. **T17 — Make new worktrees ready, cheaply and safely.** Check out a verified bootstrap slice first, then the rest in the background; clone dependencies copy-on-write only when every lockfile matches; restore LFS objects from the local store and re-verify their hashes; delete old trees by tombstone-then-background-clean so removal never blocks and never touches a live tree. *(desktop 4.29.0)*
 
 ---
 
@@ -548,4 +565,5 @@ Keep top-k by binary insertion; empty query returns cached top-level dirs; the l
 - Defaults for per-repo warm-worktree max and reap age are unknown. *(changed in desktop 3.x)* Now known (3 / 24 h); the pool's rollout state is still unknown.
 - Exact engine behaviour for "rapid follow-up preempt" and "per-task stop" capabilities is inferred (follow-up preempts in-flight turn; stop per background task).
 - Remote-control bridge transport and cloud hand-off packaging were only skimmed.
-- Rollout state of gated features is unknown. In desktop 3.x the turn server, side-session tools, warm pool and spare pre-warm were all still gated and not live in the reference session.
+- Rollout state of gated features is unknown. In desktop 3.x the turn server, side-session tools, warm pool and spare pre-warm were all still gated and not live in the reference session. *(desktop 4.29.0)* All four are still gated, `propose_branch` is still absent from the live tool list, and other gated host features seen in 4.29.0 are not covered.
+- *(desktop 4.29.0)* No 3.x build after 3.1623.0 was examined, so items tagged "changed by desktop 4.29.0" may have shipped anywhere between 3.1623.0 and 4.29.0.

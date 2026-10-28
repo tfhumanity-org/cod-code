@@ -1,7 +1,7 @@
 # 06 — Agents, skills and parallel work
 
-> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
-> Citations point into `spec/`: `[06 R13]` = requirement R13 of `spec/06-*.md`; `[06#T3]` = takeaway T3; `[07 §4.1]` = section 4.1; `[Δ43]` = item 43 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of Claude Code CLI **2.1.309** (desktop app 4.29.0) and may change in later builds.
+> Citations point into `spec/`: `[06 R13]` = requirement R13 of `spec/06-*.md`; `[06#T3]` = takeaway T3; `[07 §4.1]` = section 4.1; `[Δ43]` = item 43 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 > **TL;DR**
 > - **Delegate to keep your context clean, not to look busy.** A subagent's 50 file reads cost you one summary. The subagent starts knowing only what you wrote in its brief [06 R16].
@@ -58,6 +58,7 @@ A non-fork subagent's history is your prompt plus copies of persisted attachment
 - **Use a fork** to offload work whose intermediate output you won't need again, but which needs the context you've built, e.g. "try approach B while I keep going with A" [06#T3].
 - **Use a fresh agent** when the task is self-contained and your 150k-token context would only distract it.
 - Fork directives are short ("here's your piece"); fresh-agent prompts are full briefings [06#T3]. Don't mix the styles.
+- **Launching several forks in one turn is safe now.** Each fork's copy of your last turn marks the call that launched it as its own and every other pending call as the parent's (since 2.1.307), so sibling forks no longer pick up each other's work [06 R26a] [06#T17]. Still give each fork a clearly distinct directive (inferred).
 
 ### Caps you'll hit
 - **Nesting depth: 3.** At the cap the Agent tool is removed (`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`) [06 R3].
@@ -65,16 +66,19 @@ A non-fork subagent's history is your prompt plus copies of persisted attachment
 - **Budget.** Once `maxBudgetUsd` is exhausted, new agents are refused [06 R5].
 - **Model.** Precedence is the tool param, then frontmatter, then `CLAUDE_CODE_SUBAGENT_MODEL`, then inherit. Explore is capped at a mid/high tier when you run a top-tier model [06 R9]. To pin every *workflow* agent to one model, set `CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL` [06 R37a].
 - **Async agents can't ask you questions.** Their tool pool excludes user-interaction tools, plan mode and scheduling [06 §4.2]. Put decisions in the brief.
+- **Pane teammates inherit your command-line restrictions.** With agent teams on, a teammate launched in a terminal-multiplexer pane gets the leader's command-line deny rules as `--disallowed-tools` and its `--tools` restriction. If a deny rule can't survive that round trip unchanged, the spawn is aborted with an error rather than starting a less restricted teammate (since 2.1.309) [06 R31a] [04 R5b] [06#T18]. If a teammate spawn fails that way, simplify the rule (inferred).
 - **Subagents don't get plan approval.** In sessions without a plan file, only the main conversation can ask you to approve a plan. A subagent in plan mode puts its plan in its final message instead [06 R20a].
 
 ## 2. Worktree isolation for parallel writers
 
 - If another write-capable agent already runs in the same cwd, the new child is told to edit only what it must and to re-read files before changing them, and you're nudged toward worktree isolation [06 R10].
 - **`isolation: "worktree"`** gives the agent its own checkout under `.claude/worktrees/` on a new branch [06 R54].
-  - After the run it is **removed only if clean and HEAD unchanged**. Otherwise it is kept, and its path and branch are reported back [06 R56] [06 §4.9].
+  - After the run it is **removed only if clean and HEAD unchanged**. Otherwise it is kept, and its path and branch are reported back [06 R56] [06 §4.9]. Since 2.1.305 unchanged ones are reliably removed [06 R56].
 - The worktree base comes from `worktree.baseRef`:
   - `fresh` is the default and means **the remote default branch**;
   - `head` means your current HEAD [06 R54].
+  - In a **bare** repository a new worktree starts from the default branch, not the local HEAD (since 2.1.305) [06 R54].
+- **In a sandboxed session Claude won't run `git worktree add`**, even if you ask. Your own git would later refuse a sandbox-created worktree as having dubious ownership, so Claude hands you the exact command to run yourself once the session is over [06 R54a] [04 R45b].
 - **Gotcha:** with `fresh`, your unpushed commits and uncommitted changes are *not* in the agent's tree. Commit and push first, or switch to `head`.
 - **`ExitWorktree remove` refuses** when there are uncommitted files or commits ahead, unless the agent is explicitly told to discard [06 R55].
 - **The git stash stack is shared across worktrees** [02 R10]. Tell parallel agents never to stash, and to use WIP commits instead.
@@ -103,6 +107,7 @@ The model sees a **budgeted listing**: `name: description - when_to_use`.
 - When the user types `/name`, the model is told to invoke it only if you're asking to *run* it, not merely mentioning it [07 R11].
 - **Keep skill names plain.** A skill or command whose file or folder name contains hidden, bidirectional-control, blank-looking, `<` or `>` characters isn't offered until you rename it [07 R7a].
 - **Lost the listing after a compaction?** `/reload-skills` re-sends the full skill listing [05 R22b].
+- **`claude plugin eval` grants tools explicitly.** Since 2.1.309, in an eval run a tool call is denied unless the case's `allowed_tools` or the command line's `--allow-tools` grants it (`dontAsk` mode excepted), so evals measure the plugin's declared permissions rather than your local rules [07 R15c] [07#T20]. If an eval fails on a denied tool, list it in the case, not in your settings.
 
 ### Frontmatter that matters [07 §2.2]
 - **`allowed-tools` / `disallowed-tools`**: temporary tool changes while the skill is active. They expire at the next user message [07 R8].
@@ -163,6 +168,11 @@ Put agents in `.claude/agents/<name>.md` with frontmatter [06 §2.5]:
     - gitignored root `CLAUDE.md`, **`CLAUDE.local.md`** and `.mcp.json`, when `.worktreeinclude` patterns match them;
     - anything else listed in **`.worktreeinclude`**. Add your `.env.example`-style local config there.
   - `.worktreeinclude` is capped at **256 patterns**, each at most 1,024 bytes and 32 path segments. Extra patterns are dropped with only a log entry, so keep the file short [08 R8.3].
+  - **Heavy build caches aren't copied**, whatever `.worktreeinclude` says: `.next`, `.nuxt`, `.turbo`, `.cache`, `.yarn`, `.pnpm-store`, `.venv`, `.tox`, `.gradle`, `.terraform`, `.dart_tool`, `.parcel-cache`, `.svelte-kit`, `.angular`. There are also size caps of roughly 1 MB per file and 4 MB in total (exact semantics inferred) [08 R8.3]. Use `.worktreeinclude` for small config, not for caches or environments.
+  - **`node_modules` is cloned in when lockfiles match** (desktop 4.29.0). The app seeds `node_modules` (including per-workspace folders and Yarn's install state) from your checkout by copy-on-write cloning, but only when every lockfile present (yarn, npm, shrinkwrap, pnpm, bun) is byte-identical between your checkout and the worktree's HEAD, the destination doesn't exist yet, and it is gitignored [08 R8.1b] [08#T17]. So **commit your lockfile and gitignore `node_modules`**; otherwise every new worktree starts without dependencies.
+  - **Git LFS files are restored** from your local LFS store and re-hashed against their pointers; a mismatch is put back to the pointer [08 R8.1c].
+  - **Checkout is staged.** A verified bootstrap slice is checked out first and the rest follows in the background, which took about 60 ms and 300 ms on real repositories [08 R8.1a].
+  - **Deletes happen in the background.** A removed worktree is renamed to a hidden tombstone and deleted later with retries, resuming after a restart; the cleaner never touches a live worktree or repository it finds inside [08 R8.5a]. Disk space may come back a little after the session is gone (inferred).
   - In lazy-worktree mode, edits in your main checkout are blocked until the agent enters a worktree [08 R4.1, R8.1].
   - To pull in base-branch changes, the agent should use the app's base-sync tool rather than `git merge`/`pull`. It runs outside the sandbox [08 R8.4].
   - **Archiving keeps dirty worktrees.** A session's worktree is removed on archive unless it has uncommitted changes, in which case it is kept [08 R8.5]. If a worktree was recycled under a session, the session moves to a fresh worktree on the same branch and the agent is told old absolute paths are gone [08 R8.6].
@@ -188,11 +198,12 @@ Put agents in `.claude/agents/<name>.md` with frontmatter [06 §2.5]:
   - **Settings, one key per call**, behind a card that shows old → new value. Anything safety-related (permission mode, sandbox, computer use, browser tooling, allowed-site lists) is off limits [08 R12.1].
   - **Auto-archive is opt-in.** It's off by default. When on, it archives on PR merge or close, or after N inactive days. It holds off while a turn runs, background work would be lost, the session is pinned or on screen, or you recently restored it [08 R12.1, R12.2].
   - **Storage cleanup.** `get_storage_usage` mirrors the Settings storage page. `clean_up_worktrees` removes worktrees of sessions inactive for 30, 60 or 90 days, and anything that discards uncommitted changes is always carded [08 R12.4].
+  - **Many sessions at once.** The app caps live engine processes at max(6, installed RAM / 3 GiB). At the cap, or under OS memory pressure, it pauses the least-recently-used session that has been idle for at least 60 s; a paused session resumes cold. Sessions with a running turn, agent, scheduled job, loop wake-up or connected remote client are never paused, and unattended sessions are paused after 15 min idle [08 R5.3] [08#T16]. Expect the first turn in a long-idle session to start slower and pay for a cold cache (inferred).
   - **Keep-awake.** A running turn keeps the machine awake by default, on battery too. Ask for `request_keep_awake` before a long wait on CI or a build so it lasts until the session is idle [08 R12.5].
   - Deleting sessions and changing permission mode through tools **always** raise a card, even when other tools are auto-allowed [08 R12.6].
 - **Other desktop tools.**
   - **Terminal.** Besides reading the terminal panel, the agent can run commands *in your visible terminal* and open, list and stop its tabs. Those commands go through normal permissions, and you can watch and type into them [00 R9a]. Use this for interactive or long-lived processes you want to see.
-  - **iOS simulator.** A Settings toggle (on by default; an organisation can force it off) gives the agent simulator control (launch, screenshot, tap, swipe, type, open URL) and a build tool. Input actions are auto-approved once the session has been granted [00 R10a].
+  - **iOS simulator.** A Settings toggle (on by default; an organisation can force it off) gives the agent simulator control (launch, screenshot, tap, swipe, touch paths, type, hardware buttons, open URL) and a build tool. Desktop 4.29.0 adds `press_key` (return, delete, arrows, select-all, undo and so on, 1–20 presses), light/dark appearance, showing or hiding the on-screen keyboard, and `rotate`. Element inspection is no longer live, so expect screenshots rather than an element tree. Input actions are auto-approved once the session has been granted [00 R10a].
   - **Inline widgets.** A `visualize` server can render SVG or HTML diagrams, charts and small interactive widgets beside the reply, and a widget can send a prompt back into the chat [00 R18]. Ask for one when a picture beats a table.
 
 ## Gotchas
@@ -210,3 +221,5 @@ Put agents in `.claude/agents/<name>.md` with frontmatter [06 §2.5]:
 - **`mcp__srv` in an agent's `tools:` no longer matches by prefix** [06 R17a]. Write the server's whole name.
 - **A skill that overflows the hook budget loses its tool grants too** [07 R15a]. If its hooks were guards, nothing is checking those calls, so heed the warning.
 - **`.worktreeinclude` beyond 256 patterns is dropped**, with only a log entry to show for it [08 R8.3].
+- **No `node_modules` in a new desktop worktree?** A lockfile differs between your checkout and the branch, or `node_modules` isn't gitignored [08 R8.1b].
+- **Claude won't create a git worktree from inside the sandbox** [06 R54a]. Run the command it gives you.

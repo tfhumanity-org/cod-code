@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
 #: 01 R28 / §5 output-limit recovery nudges per round.
 MAX_OUTPUT_LIMIT_RECOVERIES = 3
+#: 01 R30 / 03 R2a unparseable tool-call retries per round (2 since 2.1.307).
+MAX_MALFORMED_TOOL_RETRIES = 2
 #: 01 R6 default stop-hook block cap (``CLAUDE_CODE_STOP_HOOK_BLOCK_CAP``).
 DEFAULT_STOP_HOOK_BLOCK_CAP = 8
 
@@ -40,7 +42,7 @@ class Guards:
     tried_reactive_compact: bool = False
     reactive_compact_depth: int = 0
     thinking_only_nudged: bool = False
-    malformed_tool_retried: bool = False
+    malformed_tool_retries: int = 0
     truncation_retried: bool = False
     stop_hook_block_count: int = 0
 

@@ -4,7 +4,7 @@
 
 Confidence tags: **observed** = behaviour seen directly in the analysed product; **inferred** = reasoned from surrounding behaviour; **observed (changelog)** = known only from the official changelog bundled with the product, not independently traced in code.
 
-Reference version: CLI 2.1.304 (first written against 2.1.295; items that changed since are marked "since 2.1.29x" or "changed in 2.1.3xx").
+Reference version: CLI 2.1.309 (first written against 2.1.295; items that changed since are marked "since 2.1.29x" or "changed in 2.1.3xx").
 
 ---
 
@@ -67,7 +67,7 @@ RO = read-only, CS = concurrency-safe. "Deferred" = schema loaded via ToolSearch
 
 | Tool (aliases) | Input fields | RO | CS | Result size limit | Deferred |
 |---|---|---|---|---|---|
-| Bash | `command: str`, `timeout?: int ms`, `description?: str`, `run_in_background?: bool`, `dangerouslyDisableSandbox?: bool` (+ internal field for simulated sed edits) | iff command proven read-only | = RO | 30k chars default (configurable 4k–128k; env up to 150k); spill ceiling 128k | no |
+| Bash | `command: str`, `timeout?: int ms`, `description?: str`, `run_in_background?: bool`, `dangerouslyDisableSandbox?: bool` | iff command proven read-only | = RO | 30k chars default (configurable 4k–128k; env up to 150k); spill ceiling 128k | no |
 | PowerShell | same as Bash | as Bash | as Bash | as Bash | no (Windows only) |
 | Read | `file_path: str` (absolute), `offset?: int`, `limit?: int`, `pages?: str`, `allow_large?: bool` (since 2.1.296) | yes | yes | unbounded by chars; self-limits by tokens | no |
 | Write | `file_path`, `content` | no | no | 100k | no |
@@ -121,6 +121,7 @@ A tool result is either content blocks (text / image / document / tool_reference
 ### Pipeline
 - **R1** MUST resolve the tool by name or alias; if the tool belongs to an MCP server still connecting, wait for it to appear before failing. Unknown tools get an immediate error result. Confidence: observed.
 - **R2** If the input is not valid JSON, MUST return an InputValidationError that echoes the first bytes received and lists likely causes (unescaped backslashes, control characters, truncation). Confidence: observed.
+- **R2a** (since 2.1.307) A tool call that cannot be parsed at all SHOULD be retried up to twice before the turn ends with an error. Confidence: observed (changelog); where in the pipeline the retry sits was not traced.
 - **R3** MUST run `coerce_input` before schema validation and SHOULD tell the model what was rewritten. Required coercions: Edit accepts `old_str`/`new_str`/`path` style names; Write accepts `file_text`/`file_content`/`text`/`body` as `content`; Grep maps `-l` and `-c` to `output_mode`, `file_path` to `path`, and drops `-r`. Confidence: observed.
 - **R4** Schema failure MUST return InputValidationError plus the tool's steer text, plus a hint to load the schema via ToolSearch if the tool is deferred and its schema was never sent. Confidence: observed.
 - **R5** `validate_input` failure MUST return its message as a tool error and record its `errorCode`. A validator MAY return "ask" to convert the failure into a permission prompt. Confidence: observed.
@@ -172,12 +173,13 @@ A tool result is either content blocks (text / image / document / tool_reference
 - **R38** No persistent shell process; each command runs in a fresh `-c` shell that sources the session snapshot (login shell only if no snapshot). See §4.5. Confidence: observed.
 - **R39** Working directory persists across calls; shell variables do not. The new cwd is read back from a temp file and validated (no dot segments, no device or network paths). If it lands outside allowed directories, reset it and say so in the result. Subagents MAY pin cwd. Confidence: observed.
 - **R40** Timeout default 120,000 ms, maximum 600,000 ms (env `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`). On timeout the main agent's command is moved to the background (not killed) and the result gives the task id and output file (env `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS`). Confidence: observed.
-- **R41** `run_in_background` streams output to `<tmp>/<session>/tasks/<id>`; the model is told it will be notified on completion and can Read the file for interim output. Users can background a running command with a keystroke. GetTask/TaskStop manage tasks. Confidence: observed. (changed in 2.1.300) In interactive sessions the launch result now tells the model it will be notified and must not poll the output file or sleep while waiting; it should read the file only when the user asks or when it needs an early signal such as a ready line or a port. Confidence: observed.
+- **R41** `run_in_background` streams output to `<tmp>/<session>/tasks/<id>`; the model is told it will be notified on completion and can Read the file for interim output. Users can background a running command with a keystroke. GetTask/TaskStop manage tasks. Confidence: observed. (changed in 2.1.300) In interactive sessions the launch result now tells the model it will be notified and must not poll the output file or sleep while waiting; it should read the file only when the user asks or when it needs an early signal such as a ready line or a port. Confidence: observed. (changed in 2.1.307) A background command stopped by a connected host application MUST NOT be reported to the model as stopped by the user; the stop notice names the command's output file. Confidence: observed (changelog).
+- **R41b** (changed in 2.1.305) Disk-full diagnosis: when a shell command fails because the volume holding the harness temp directory is out of space or over quota, the result MUST say so plainly rather than show a generic failure. The harness probes with a small test write next to the output file and distinguishes out of space, quota exceeded and exhausted inodes. The result states that the command may not have run or that its output was lost, suggests pointing `CLAUDE_CODE_TMPDIR` at another volume, and tells the model to consult the user before deleting anything on the user's own machine to free space. Earlier builds had a less specific version. Confidence: observed (code); the "nothing ran" framing is observed (changelog).
 - **R41a** (since 2.1.300) Background-command lifetime: when the harness exits, background commands still running 1.5 s after the stop request MUST be force-killed (observed (changelog)). In remote sessions that enforce a background deadline, the Bash guidance tells the model that a `run_in_background` command keeps running after the reply until it finishes or times out, whereas processes detached with `nohup` or `&` are stopped a few minutes after the reply (observed). If a command finishes in the instant between the user's background request and the move, and its output was not retained, the result MUST say so explicitly rather than report an empty background task (observed).
 - **R42** A foreground command that begins with `sleep N` where N ≥ 25 s MUST be rejected, pointing at background execution or Monitor and forbidding chained shorter sleeps. Confidence: observed.
 - **R43** Bash `is_read_only` parses the command against a read-only allowlist (doc 04 §4.3); `is_concurrency_safe = is_read_only`. Confidence: observed.
 - **R44** Reject commands containing control characters (they could be hidden in the approval UI). Confidence: observed.
-- **R45** In-place `sed` edits SHOULD be previewed as a diff and applied by the harness with a base-hash check. Confidence: observed.
+- **R45 (removed in 2.1.309)** Through 2.1.308 an in-place `sed` edit was simulated by the harness, previewed as a diff in the approval dialog and applied with a base-hash check (an internal Bash input field carried the simulated edit). From 2.1.309 the preview path, its dialog branches and the internal field are gone; `sed -i` runs as an ordinary shell command under the normal shell safety rules (doc 04) and, like any shell write, is not tracked by the read ledger. The reason is not documented. Confidence: observed.
 - **R46** Stdout that is a data-URI image becomes an image block. Results MAY carry a rate-limit hint for `gh` and a working-tree diff for hooks/UI. `CLAUDE_CODE_SHELL_PREFIX` wraps every command. Confidence: observed.
 - **R47** The `description` input exists for the human approver and SHOULD be guided to describe intent without echoing the command, flags or paths. Confidence: observed.
 
@@ -206,6 +208,7 @@ A tool result is either content blocks (text / image / document / tool_reference
 - **R61** WebFetch upgrades to HTTPS, refuses dotless hosts, does not follow cross-host redirects (reports them), converts to Markdown, answers `prompt` with a small fast model, caches 15 min (`CLAUDE_CODE_WEBFETCH_CACHE_TTL_MS`), paginates with `offset`, wraps content in an untrusted-content tag. Confidence: observed. (changed in 2.1.299) The answering model's effort level is chosen the same way as for WebSearch. Confidence: observed (changelog).
 - **R61a** (since 2.1.300) WebFetch keeps a per-session memo of failed URLs. A repeat fetch of a URL that failed shortly before MUST NOT be attempted; the result instead reports that the URL was not fetched, how long ago it failed, and tells the model to continue without it unless it was explicitly asked to retry. Behind a remote switch that defaults on; the changelog scopes it to cloud collaboration sessions, while the code path is not restricted to them but needs a recorded prior failure. Confidence: observed (reach uncertain).
 - **R62** WebSearch is a nested API call using the server-side web search tool with at most 8 uses; guidance requires a sources section and awareness of the current year. Confidence: observed.
+- **R62a** (changed in 2.1.307) When the session's web-search budget is exhausted, the notice to the model MUST also forbid working around it by searching through a browser or computer-use tool. Confidence: observed (changelog); the budget logic itself is unchanged in 2.1.309 (observed).
 - **R63** Monitor emits one notification per stdout line or per websocket frame (≤1 MiB), with SSRF guards against private, link-local and cloud-metadata addresses; guidance covers line buffering and that no output does not mean success. Confidence: observed.
 - **R64** LSP offers 9 operations (definition, references, hover, document symbols, workspace symbols, implementation, prepare call hierarchy, incoming calls, outgoing calls) with 1-based positions; Edit/Write notify the language server of changes and saves. Confidence: observed.
 - **R65** Background/system notifications injected into context MUST be labelled as not user input and must escape any closing system-reminder tags in their content. Confidence: observed.
@@ -565,6 +568,8 @@ def search(query, tools, max_results=5):
 | Formatter-change note | ≤5 file names |
 | Simple mode | `CLAUDE_CODE_SIMPLE` |
 | Shell wrapper | `CLAUDE_CODE_SHELL_PREFIX` |
+| Harness temp directory override | `CLAUDE_CODE_TMPDIR` (suggested by the disk-full diagnosis, R41b) |
+| Unparseable tool-call retries | 2 (since 2.1.307, changelog) |
 
 ---
 
@@ -599,6 +604,7 @@ def search(query, tools, max_results=5):
 - **T13** Never let a failure look like an empty answer: a search program that crashed must surface as an error, not "no matches"; a file in an encoding you cannot round-trip must be refused, not silently re-encoded; an oversized image must be rejected before decoding. A wrong-but-plausible result costs more turns than an honest error.
 - **T14** Give file-reading tools an explicit escape hatch (a flag such as `allow_large`) for the rare case where the whole file is needed, instead of loosening the default caps for everyone; and remember recent fetch failures so the model is not tempted to retry a dead URL in a loop.
 - **T15** Tell the model the real lifetime of anything it starts in the background, and say "you will be notified, do not poll or sleep" in the launch result itself; on exit, give background work a short grace period and then kill it.
+- **T16** When the environment rather than the command fails (a full disk, an exhausted quota), diagnose the specific cause, say whether the command may not have run, name the knob that moves the harness's own scratch space, and tell the model to ask the user before deleting anything to free room. A vague failure invites the model to "fix" it destructively.
 
 ---
 
@@ -613,3 +619,4 @@ def search(query, tools, max_results=5):
 - The desktop host appears to add its own MCP tools but not to redefine core tools (inferred).
 - The precise upper bound of `allow_large` reads, and how the PDF page budgets (R52a) are switched on, were not traced.
 - Several 2.1.296–2.1.303 items (R33 encoding refusals, R50 extra binary types, R41a force-kill delay) are known from the bundled changelog only.
+- Several 2.1.305–2.1.307 items (R2a unparseable-call retries, R41 host-stop wording, R62a search-exhausted notice) are known from the changelog only; why the in-place `sed` preview (R45) was removed in 2.1.309 is undocumented.

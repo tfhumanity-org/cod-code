@@ -2,7 +2,8 @@
 
 Implements spec 03 R1-R8 and the R6 order:
 
-    unknown tool?            -> error result (03 R1, 01 R11)
+    unknown tool?            -> error result (03 R1, 01 R11); an invented ``GetTask``
+                                gets fixed guidance once per session (06 R43c)
     JSON parse error?        -> InputValidationError echoing the first bytes + likely
                                 causes (unescaped backslashes, control chars, truncation) (03 R2)
     coerce_input             -> notes telling the model what was rewritten (03 R3)
@@ -52,6 +53,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from harnesslab.hooks.types import HookEvent
 from harnesslab.permissions.types import Decision, HookReason, PermissionPromptRequest
@@ -70,6 +72,9 @@ from harnesslab.types import (
 from harnesslab.util.abort import AbortedError
 from harnesslab.util.schema import validate
 from harnesslab.util.text import wrap_system_reminder
+
+if TYPE_CHECKING:
+    from harnesslab.runtime import SessionContext
 
 FIRST_BYTES_ECHO = 200  # design choice: how much malformed input to echo back (03 R2)
 ERROR_OPEN, ERROR_CLOSE = "<tool_use_error>", "</tool_use_error>"
@@ -257,18 +262,29 @@ def _post_hooks(tool: Tool, inp: dict, block: ToolResultBlock, out: ToolOutput, 
     return block, agg.prevent_continuation
 
 
+HALLUCINATED_POLL_TOOL = "GetTask"
+GET_TASK_GUIDANCE = (
+    "There is no GetTask tool. A background command's result is delivered to you automatically "
+    "when it finishes, so there is nothing to check: continue with other work or end your turn."
+)
+
+
+def unknown_tool_text(name: str, ctx: SessionContext) -> str:
+    """03 R1 error text; 06 R43c (2.1.309): the first call to an invented ``GetTask`` gets
+    guidance instead, later ones the plain error (the guidance is not repeated)."""
+    if name == HALLUCINATED_POLL_TOOL and not ctx.extra.get("get_task_guided"):
+        ctx.extra["get_task_guided"] = True
+        return GET_TASK_GUIDANCE
+    return f"No such tool available: {name}. Only the tools listed in this conversation can be called."
+
+
 def run_tool_use(block: ToolUseBlock, tool: Tool | None, call_ctx: ToolCallContext) -> ToolCallOutcome:
     """Run one tool call through the full R6 pipeline. Never raises."""
     ctx = call_ctx.session
 
     # R1 / 01 R11 - unknown tool
     if tool is None:
-        return _error_outcome(
-            block,
-            call_ctx,
-            f"No such tool available: {block.name}. Only the tools listed in this conversation can be called.",
-            ToolErrorCode.UNKNOWN_TOOL,
-        )
+        return _error_outcome(block, call_ctx, unknown_tool_text(block.name, ctx), ToolErrorCode.UNKNOWN_TOOL)
 
     # R2 - malformed JSON
     if block.parse_error is not None:

@@ -1,6 +1,6 @@
 # 01 — Instructions and memory: what Claude actually sees
 
-> Behaviour described here is as of CLI 2.1.304 and may change. Every claim cites the functional spec in `spec/` as `[file Rn]` (requirement), `[file#Tn]` (takeaway) or `[Δ n]` (item n in `CHANGES-2.1.236-to-2.1.295.md`). "(inferred)" means the spec itself marks the point as inferred, or it is my reading of a gap in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of CLI 2.1.309 (desktop app 4.29.0) and may change. Every claim cites the functional spec in `spec/` as `[file Rn]` (requirement), `[file#Tn]` (takeaway) or `[Δ n]` (item n in `CHANGES-2.1.236-to-2.1.295.md`). "(inferred)" means the spec itself marks the point as inferred, or it is my reading of a gap in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 Most "Claude ignored my instructions" problems come from one of three causes. The file was never loaded. It was loaded but buried. Or it was a chat message that got summarised away. This chapter covers what gets loaded, in what order, and when. It also covers how to write instructions that still hold three compactions later, and how to use auto-memory without filling it with noise.
 

@@ -100,6 +100,20 @@ def test_split_blocks_missing_boundary_is_all_org():
     assert [b.cache_control for b in blocks] == [None, GLOBAL_CACHE, ORG_CACHE]
 
 
+def test_global_scope_only_on_first_party_endpoints(ctx):
+    from harnesslab.api.caching import global_cache_allowed
+
+    assert global_cache_allowed({}) and global_cache_allowed({}, provider="anthropicAws")  # 01 R41 (2.1.307)
+    assert not global_cache_allowed({}, provider="bedrock") and not global_cache_allowed({}, provider="foundry")
+    gateway = {"ANTHROPIC_BASE_URL": "https://llm-gateway.example.com"}
+    assert not global_cache_allowed(gateway)
+    assert global_cache_allowed(gateway, base_url_first_party=True)
+    assert global_cache_allowed({"ANTHROPIC_BASE_URL": "https://api.anthropic.com"})
+    ctx.env = gateway
+    blocks = _builder().build(ctx, [])
+    assert GLOBAL_CACHE not in [b.cache_control for b in blocks] and blocks[1].cache_control == ORG_CACHE
+
+
 def test_bare_mode(ctx):
     ctx.env = {"CLAUDE_CODE_SIMPLE": "1"}
     ctx.extra["today"] = "2026-01-02"

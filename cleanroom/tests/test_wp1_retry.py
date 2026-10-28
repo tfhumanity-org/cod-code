@@ -412,3 +412,142 @@ def test_quarantined_tool_stays_bare_in_later_requests(ctx):
     assert tool_schemas(ctx, "m")[0]["input_schema"]["properties"] == {"x": {"type": "string"}}
     ctx.extra["mcp_schema_quarantine"] = ["mcp__srv__bad"]
     assert tool_schemas(ctx, "m")[0]["input_schema"] == {"type": "object", "properties": {}}
+
+
+# ------------------------------------------------------------------ 2.1.305-2.1.309 (01 R18b, R25 tool search)
+
+
+def _usage_fail(reset_s=3 * 3600):
+    e = _usage_err(reset_s)
+    return fail(e)
+
+
+def _probing_ctx(ctx, recheck_ms="60000"):
+    ctx.env = {
+        "CLAUDE_CODE_RETRY_WATCHDOG": "1",
+        "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS": str(6 * 3600_000),
+        "CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS": recheck_ms,
+    }
+    ctx.extra.update(is_subscriber=True, retry_rng=random.Random(0))
+    return no_sleep(ctx)
+
+
+def test_usage_recheck_interval_knob_and_backoff():
+    from harnesslab.api.retry import usage_limit_recheck_ms, usage_recheck_interval_ms
+
+    assert usage_limit_recheck_ms({}) is None
+    assert usage_limit_recheck_ms({"CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS": "5"}) == 60_000
+    assert usage_limit_recheck_ms({"CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS": str(10**9)}) == 3 * 3600_000
+    rng = random.Random(1)
+    first, second = usage_recheck_interval_ms(60_000, 1, 0, rng), usage_recheck_interval_ms(60_000, 2, 0, rng)
+    assert 120_000 <= first <= 150_000 and 240_000 <= second <= 300_000  # exponential with <= 25 % jitter
+    assert usage_recheck_interval_ms(60_000, 1, 2, rng) >= 480_000  # false lifts raise the exponent
+    assert usage_recheck_interval_ms(60_000, 30, 0, rng) == 3 * 3600_000
+
+
+def test_usage_probe_admitted_ends_sleep_early_and_ledger_counts_slept_time(ctx, scripted):
+    slept = _probing_ctx(ctx)
+    answers = iter([False, "admitted"])
+    ctx.extra["usage_limit_probe"] = lambda req: next(answers)
+    scripted.add(_usage_fail(), say("ok"))
+    _, err = _collect(call_with_retries(ModelRequest(model="m", query_source="main"), ctx))
+    assert err is None and len(scripted.requests) == 2
+    assert sum(slept) < 3600  # far less than the 3 h reset
+    # 30 s status slices; first probe after 60 s, the next after a backed-off interval
+    assert slept[:2] == [30, 30] and sum(slept) > 120
+
+
+def test_usage_probe_ambiguous_answers_keep_sleeping(ctx, scripted):
+    slept = _probing_ctx(ctx, recheck_ms=str(3 * 3600_000))
+
+    def probe(req):
+        raise RuntimeError("network")
+
+    ctx.extra["usage_limit_probe"] = probe
+    scripted.add(_usage_fail(4 * 3600), say("ok"))
+    _, err = _collect(call_with_retries(ModelRequest(model="m", query_source="main"), ctx))
+    assert err is None and abs(sum(slept) - 4 * 3600) < 1e-6  # slept to the reset despite the probe
+
+
+def test_usage_probe_gating(ctx):
+    from harnesslab.api.retry import usage_probe_block_reason
+
+    req = ModelRequest(model="m", query_source="main")
+    ctx.extra["is_subscriber"] = True
+    assert usage_probe_block_reason(req, ctx) is None
+    assert "low-priority" in usage_probe_block_reason(ModelRequest(model="m", query_source="title"), ctx)
+    ctx.extra["usage_limit_probe_enabled"] = False
+    assert "kill switch" in usage_probe_block_reason(req, ctx)
+    ctx.extra["usage_limit_probe_enabled"] = True
+    ctx.env = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    assert "essential" in usage_probe_block_reason(req, ctx)
+    ctx.env = {}
+    ctx.extra["first_party"] = False
+    assert "first-party" in usage_probe_block_reason(req, ctx)
+    ctx.extra.update(first_party=True, is_subscriber=False)
+    assert "subscriber" in usage_probe_block_reason(req, ctx)
+
+
+def test_usage_probe_not_sent_when_blocked(ctx, scripted):
+    _probing_ctx(ctx)
+    ctx.extra["is_subscriber"] = False
+    calls = []
+    ctx.extra["usage_limit_probe"] = lambda req: calls.append(req) or True
+    scripted.add(_usage_fail(600), say("ok"))
+    _collect(call_with_retries(ModelRequest(model="m", query_source="main"), ctx))
+    assert calls == []
+
+
+def test_usage_probe_false_lift_raises_exponent(ctx):
+    _probing_ctx(ctx)
+    c = RetryCounters(usage_probe_said_lifted=True)
+    plan, c = _plan(_usage_err(1800), ctx, persistent=True, counters=c)
+    assert plan.usage_limit and c.usage_probe_false_lifts == 1 and not c.usage_probe_said_lifted
+
+
+def test_tool_search_refusal_latches_off_and_inlines_deferred_tools(ctx, scripted):
+    from harnesslab.api.request import tool_schemas
+    from harnesslab.tools.base import Tool
+
+    class Search(Tool):
+        name = "ToolSearch"
+
+    class Lazy(Tool):
+        name = "Lazy"
+        should_defer = True
+
+    ctx.tools = [Search(), Lazy()]
+    assert [t["name"] for t in tool_schemas(ctx, "m")] == ["ToolSearch"]
+    msgs = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference", "tool_name": "Lazy"}]}]}]
+    scripted.add(fail(APIError(ErrorKind.BAD_REQUEST, "tool_reference blocks are not supported", status=422)), say("ok"), say("ok"))
+    req = ModelRequest(model="m", messages=msgs, tools=tool_schemas(ctx, "m"))
+    _, err = _collect(call_with_retries(req, ctx))
+    assert err is None and ctx.extra["tool_search_latched_off"] is True  # 01 R25 (2.1.305)
+    resent = scripted.requests[1]
+    assert [t["name"] for t in resent.tools] == ["Lazy"]
+    assert resent.messages[0]["content"][0]["content"][0]["type"] == "text"
+    assert [t["name"] for t in tool_schemas(ctx, "m")] == ["Lazy"]  # stays off
+
+
+def test_tool_search_sticky_without_toolsearch_and_env_override(ctx):
+    from harnesslab.api.request import clear_tool_search_stickiness, tool_search_active
+    from harnesslab.tools.base import Tool
+
+    class Search(Tool):
+        name = "ToolSearch"
+
+    ctx.tools = []
+    assert not tool_search_active(ctx) and ctx.extra["ran_without_tool_search"]
+    ctx.tools = [Search()]
+    assert not tool_search_active(ctx)  # sticky: the conversation already ran without it
+    ctx.env = {"ENABLE_TOOL_SEARCH": "true"}
+    assert tool_search_active(ctx)
+    ctx.env = {}
+    clear_tool_search_stickiness(ctx)  # compaction or /clear
+    assert tool_search_active(ctx)
+
+
+def test_prompt_too_long_only_from_the_api_error():
+    # 01 R26 / 05 R27 (2.1.306): an unrelated 400 in a tool-heavy session is not prompt-too-long
+    assert error_kind_from_status(400, "tools: too many tool definitions (612)") == ErrorKind.BAD_REQUEST
+    assert error_kind_from_status(400, "prompt is too long: 210000 tokens > 200000 maximum") == ErrorKind.PROMPT_TOO_LONG

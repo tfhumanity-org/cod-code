@@ -2,7 +2,7 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 >
-> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section.
+> Reference version: desktop app 4.29.0, bundling CLI 2.1.309 (first written against desktop 2.31226.1 / CLI 2.1.295; previously refreshed against desktop 3.1623.0 / CLI 2.1.304). Changed items are marked "(changed in desktop 3.x)" or "(changed by desktop 4.29.0)"; new items carry suffix IDs or are appended at the end of their section. The 4.29.0 tag means "absent from the 3.1623.0 spec, present in 4.29.0": the change may have landed anywhere in the later 3.x line, not necessarily in 4.0.
 
 ## 1. Purpose & scope
 
@@ -21,6 +21,8 @@ Out of scope: renderer UI layout, native add-on internals, the browser-extension
 - simulator tooling (R10a) and many more in-process MCP servers (below).
 
 Computer use (specs 09 and 10) changed little in this release.
+
+**Version line (changed by desktop 4.29.0).** 4.x is a version-line reset (the minor number is a build counter that restarted at the major bump). The observable deltas since 3.1623.0 are infrastructure: the utility-process model, the worktree pipeline (08 R8.1a, R8.5a), the simulator helper (R10, R10a) and packaging (R1b). No new user-facing Code-tab tools were found; the window set and the `ccd_*` tool roster are unchanged. The host runs on Electron 44.9.3 and requires macOS 13 or later. *Confidence: observed.*
 
 **Engine.** A standalone command-line agent binary. The host never reimplements the agent loop. It launches the engine as a child process through the Agent SDK and talks to it over a bidirectional JSON stream (see 01 §R12).
 
@@ -61,7 +63,11 @@ A JSON registry file in host storage lists all worktrees. A warm pool of pre-cre
 | shell path | resolves the user's login-shell environment |
 | stall sampler | profiles main-thread stalls |
 
+*(changed by desktop 4.29.0)* The heavy-work role is now launched as about 20 separately named, single-purpose **services** from one worker bundle. Each service has its own RPC timeout and scheduling priority, and can optionally disclaim inherited OS privacy grants. Services cover git, terminal-screen rendering, worktree copy, worktree cleanup (deferred deletes, 08 R8.5a), storage scans, config reads, key conversion, transcript reads, diagnostics, file hashing, simulator accessibility and archive work. A crash or hang in one service does not take down the others. The other roles in the table are unchanged. *Confidence: observed.*
+
 **Helpers**: a computer-use helper, a browser native-messaging host, an iOS-simulator sidecar, a permission fixer, a helper that disclaims inherited OS privacy permissions for child processes, and an optional Linux VM.
+
+*(changed by desktop 4.29.0)* The iOS-simulator sidecar is now a background-only native app bundle (no Dock icon; requires macOS 15) that links the simulator, video-encoding and media frameworks and streams the simulator screen as video. It replaces the earlier plain stdio sidecar (R10). *Confidence: observed.*
 
 **In-process MCP servers.** The host exposes its capabilities to the engine as SDK MCP servers. They cover the session, session management, pull requests, views and panes, host utilities, the sidebar, settings, windows, directories, connectors, the terminal, the preview browser, computer use, scheduled tasks and a connector registry.
 
@@ -83,6 +89,7 @@ Other ids in the roster serve the non-coding (collaborative-workspace) surface, 
 
 - **R1 Web front-end as GUI.** The main window MUST load the product web app into an embedded view and select the coding route when the sidebar is in coding mode. For third-party-inference deployments, a bundled copy of the front-end MUST be served from a custom app-scheme origin, with stubbed bootstrap endpoints. *Confidence: observed.*
 - **R1a Design-route links (changed in desktop 3.x).** Links to the product's visual-design route MUST NOT open inside the main view. They open in a dedicated design window instead (R15). *Confidence: observed.*
+- **R1b Single-archive front-end (changed by desktop 4.29.0).** In packaged builds the bundled front-end MUST be served from one archive file shipped beside the app archive. If that file is missing or is not a regular file, the host MUST serve nothing from it and log that a reinstall is needed. Smaller resources that used to sit loose in the app's resources folder (the browser shim, bundled skills, the artifact chart/table/diagram libraries) now live inside the app archive, and the simulator sandbox profile is embedded in the host's code. *Confidence: observed.*
 - **R2 IPC origin validation.** Every privileged IPC handler MUST check that the sender is the top-level frame and that its origin is in an allowlist (the product domains plus the bundled app-scheme origin). Channel names SHOULD be generated per interface and method, and payloads MUST be validated against typed schemas. Preload scripts expose namespaced binding objects (settings, web, skills, simulator and so on). *Confidence: observed.*
   *(changed in desktop 3.x)* The allowlist now also admits the preview subdomains of the product domains. Development hosts and localhost are admitted only while a developer URL override is active. Preloads may carry a looser copy of the list for early checks, but the main-process check is the authoritative one. New binding namespaces cover design-window PDF export, the artifact renderer and computer use. *Confidence: observed.*
 - **R3 Pinned engine.** The host MUST download a specific engine version, store it under a path keyed by version and content hash, and verify it before use. A developer-only env var (`CLAUDE_CODE_LOCAL_BINARY`) MAY override the binary. *Confidence: observed.*
@@ -97,7 +104,7 @@ Other ids in the roster serve the non-coding (collaborative-workspace) surface, 
   Per session, it MUST set `BROWSER` to the shim (R7) and pass a bridge descriptor `{socket, key}` in `CLAUDE_BROWSER_BRIDGE`. *Confidence: observed.*
 
   *(changed in desktop 3.x)*
-  - The `BROWSER` / `CLAUDE_BROWSER_BRIDGE` pair is now **conditional**. It is under a staged rollout, and it MUST be skipped when the user already has `$BROWSER` set or when policy disables deep links. A live 3.1623.0 session had neither variable set. Treat the bridge as "when enabled".
+  - The `BROWSER` / `CLAUDE_BROWSER_BRIDGE` pair is now **conditional**. It is under a staged rollout, and it MUST be skipped when the user already has `$BROWSER` set or when policy disables deep links. A live 3.1623.0 session had neither variable set. Treat the bridge as "when enabled". *(desktop 4.29.0: unchanged; a live session still had neither variable set.)*
   - Empty-valued variables are dropped before spawn, so `ANTHROPIC_API_KEY` is absent rather than set to empty.
   - The host now sets many more informational variables (app and SDK versions, session ids, messaging socket and so on). Those belong to the engine specs, not here.
 
@@ -133,8 +140,26 @@ Other ids in the roster serve the non-coding (collaborative-workspace) surface, 
 - **R9 Terminal.** PTYs MUST live in the pty-host process. Shell-integration marks (OSC 133) MUST carry a per-session nonce so that program output cannot spoof them. Scrollback persisted to disk MUST be redacted. A tool that reads the terminal SHOULD render the screen with a headless terminal emulator in the heavy-work process. *Confidence: observed (rendering location inferred).* *(changed in desktop 3.x)* The nonce now also applies to PowerShell integration.
 - **R9a Terminal write tools (changed in desktop 3.x).** Besides `read_terminal`, the terminal server exposes `run_in_terminal`, `open_terminal_tab`, `list_terminal_tabs` and `stop_terminal_tab`. These run commands in the user's visible terminal panel, so the user can watch and interact. They go through the normal permission and classifier path. *Confidence: observed.*
 - **R10 iOS simulator sidecar.** The sidecar MUST communicate over stdio JSON-RPC and run under a deny-by-default sandbox profile: no network and no home-directory access. It may run only `xcrun`, `xcodebuild` and `plutil`. *Confidence: observed.* *(changed in desktop 3.x: clarification)* The profile denies direct network sockets and content reads under the home and volume roots. It does not narrow system-service lookups or device-driver access by name, so "no network" means "no direct sockets".
+
+  *(changed by desktop 4.29.0)* The form changed and the policy held. The sidecar is now the native helper app (§2 Helpers), launched under the OS sandbox-exec facility with a deny-default profile embedded in the host's code rather than shipped as a resources file. The host-side command allowlist (`xcrun`, `xcodebuild`, `plutil`) is unchanged. The profile still allows writes only to simulator state, scratch space and the helper's own GPU-shader cache. Further detail now visible:
+  - the global and simulator preference domains are readable through the preferences daemon;
+  - file metadata (stat) under the home directory is allowed, so the helper can learn names and sizes but not contents;
+  - the user's SSH control directories and the developer-tool lookup cache are explicitly denied;
+  - process execution is allowed only from the helper's own bundle, the system binary directories, the active Xcode and the system developer directory;
+  - signals may be sent only to itself.
+
+  *Confidence: observed.*
 - **R10a Simulator tool surface (changed in desktop 3.x).** A Settings toggle for iOS simulator access (default on; an organisation can force it off) enables a `Claude Code iOS Simulator` server with two tools:
-  - `control`: attach the live panel, launch an app, screenshot, inspect, tap, swipe, single- and two-finger touch paths, text, hardware buttons, open URL, detach, plus device-pose actions. Input actions are auto-approved once the session has been granted.
+  - `control`: attach the live panel, launch an app, screenshot, tap, swipe, single- and two-finger touch paths, text, hardware buttons, open URL, detach, plus the actions listed below. Input actions are auto-approved once the session has been granted.
+
+  *(changed by desktop 4.29.0)* The live `control` actions are: `attach`, `launch`, `screenshot`, `tap`, `swipe`, `touch_path`, `touch2_path`, `text`, `button`, `press_key`, `set_appearance`, `appearance`, `set_keyboard`, `open_url`, `detach` and `rotate`.
+  - `press_key` presses a key or edit command (return, delete, forward delete, arrows, home/end, page up/down, select-all, undo, redo) 1–20 times.
+  - `set_appearance` / `appearance` set or report light or dark mode.
+  - `set_keyboard` shows or hides the on-screen keyboard.
+  - `rotate` rotates the device by 90° in either direction (iOS only).
+  - `inspect` (element inspection) is no longer live: it is now behind a remote gate and is not covered. The earlier generic "device-pose actions" are, in the live surface, just `rotate`.
+
+  Per-device consent is recorded in settings. A `simulatorStatusBar` setting (live / time / full, default live) exists; that it controls the simulator's status-bar override is *inferred*. *Confidence: observed (actions, setting); inferred (setting effect).*
   - `build`: builds the app; its status query is auto-approved.
 
   Hardening: screenshot PNG dimensions MUST be validated (≤8192 px), and `open_url` MUST refuse the `file`, `javascript`, `data`, `vbscript` and `blob` schemes. When the server is present, the auto-mode classifier receives simulator-specific allow and soft-deny rules. Other simulator tools seen in the bundle are gated and not covered. *Confidence: observed.*
@@ -214,6 +239,10 @@ def create_worktree(repo, slug, prefix=setting("branch prefix") or "claude"):
 | Browser-pane storage | in-memory by default; opt-in shared persisted mode | per workspace or session |
 | Design windows | ≤10, cascade 28 px | |
 | Simulator screenshot max dimension | 8192 px | |
+| Simulator `press_key` count | 1–20 | changed by desktop 4.29.0 |
+| `simulatorStatusBar` | live / time / full, default live | changed by desktop 4.29.0; effect inferred |
+| Heavy-work services | ~20 named services, one worker bundle | changed by desktop 4.29.0 |
+| Electron | 44.9.3 | desktop 4.29.0 |
 | Inline widget cap | ~200k chars | |
 | Shim protocol version | 1 | `{v,key,url}` |
 | Dev launch file | `.claude/launch.json` | servers receive `PORT` |
@@ -226,7 +255,7 @@ def create_worktree(repo, slug, prefix=setting("branch prefix") or "claude"):
 - Running the real engine and the real web app lets the product UI and the agent engine ship on independent schedules, and keeps behaviour identical across surfaces.
 - Pinning by version and hash makes it trivial to tell which engine produced a session, and makes rollbacks reliable.
 - Checking origin and frame defends against a compromised sub-frame that could otherwise call privileged channels by name.
-- Utility processes isolate hangs and crashes from the UI thread.
+- Utility processes isolate hangs and crashes from the UI thread. *(changed by desktop 4.29.0)* Splitting the heavy-work process into named services with their own timeouts extends the same idea one level down: a slow storage scan can no longer delay a git call.
 - Per-tab storage partitions and session-scoped loopback ports stop previews from leaking cookies or reaching other local services. *(changed in desktop 3.x)* Partitions are now per workspace or session and ephemeral by default. That keeps the isolation between projects while letting tabs in one project share a login, and the opt-in shared mode trades isolation for convenience explicitly.
 - Falling back to the OS browser for declined URLs means the bridge can only add a capability (showing a page in the pane); it can never make a URL disappear.
 - Splitting private-network approval into read and trust levels lets the agent look at a router or intranet page without being allowed to act on it.
@@ -243,6 +272,7 @@ def create_worktree(repo, slug, prefix=setting("branch prefix") or "claude"):
 - **T8 Verify what you hand to the engine.** When a host drops a helper script on disk for the engine to execute, give it a content-hash name in an owner-only directory and check owner, mode, size and bytes before trusting it.
 - **T9 Sandbox generated content by network, not just by origin.** Render agent-made artifacts in a partition that cancels every request except its own scheme and a bundled library allowlist, and route tool calls through a host transport that can refuse them.
 - **T10 Graduated trust for private networks.** Separate "may read" from "may act" approvals for private-network origins, and budget pane screenshots separately from computer-use screenshots.
+- **T11 One worker bundle, many named services.** Ship heavy background work as a single bundle but launch it as separate, named single-purpose service processes, each with its own RPC timeout and priority. A slow or crashed job then stalls only its own service, and you avoid shipping and versioning many bundles. *(desktop 4.29.0)*
 
 ## 8. Uncertainties
 
@@ -253,3 +283,4 @@ def create_worktree(repo, slug, prefix=setting("branch prefix") or "claude"):
 - *(desktop 3.x)* The bridge rollout state for any given user is unknown; it was off in the session examined.
 - *(desktop 3.x)* Launch status of the coding-tab artifact pane is unknown.
 - *(desktop 3.x)* Several additional windows, servers and simulator tools exist in the bundle behind gates or only in development builds; they are deliberately not covered.
+- *(desktop 4.29.0)* No 3.x build between 3.1623.0 and 4.29.0 was examined, so items tagged "changed by desktop 4.29.0" may have shipped at any point in that range. Further gated surfaces in 4.29.0 (for example additional simulator actions and tools, and other host-side features whose launch status is unknown) are deliberately not covered.

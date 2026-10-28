@@ -15,7 +15,7 @@ Order of checks (first match wins):
 3. stream truncated in non-interactive / subagent context -> nudge
    (``TRUNCATED_RESPONSE_RECOVERY``, 01 R29).
 4. ``stop_reason == "tool_use"`` with no parseable tool block -> tombstone +
-   retry once (``MALFORMED_TOOL_USE_RETRY``) else
+   retry up to twice (``MALFORMED_TOOL_USE_RETRY``) else
    ``MALFORMED_TOOL_USE_EXHAUSTED`` (01 R30).
 5. thinking-only end -> nudge once (``THINKING_ONLY_RETRY``, 01 R31).
 6. output filtered by safety classifier -> explanatory meta note (01 R32).
@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from harnesslab.interfaces import Compactor
 from harnesslab.loop import nudges
-from harnesslab.loop.state import MAX_OUTPUT_LIMIT_RECOVERIES, Continue, LoopState, QueryParams, Terminal
+from harnesslab.loop.state import MAX_MALFORMED_TOOL_RETRIES, MAX_OUTPUT_LIMIT_RECOVERIES, Continue, LoopState, QueryParams, Terminal
 from harnesslab.runtime import SessionContext
 from harnesslab.types import (
     ApiErrorDetail,
@@ -162,12 +162,15 @@ def recovery_ladder(
 
     # 4. malformed tool use (01 R30)
     if last.stop_reason == "tool_use" and not last.is_api_error and not parseable_tool_block(last):
-        if g.malformed_tool_retried:
+        if g.malformed_tool_retries >= MAX_MALFORMED_TOOL_RETRIES:
             return Terminal(
                 TerminalReason.MALFORMED_TOOL_USE_EXHAUSTED,
-                surface=_error_row("The model produced an unparseable tool call twice.", ErrorKind.MALFORMED),
+                surface=_error_row(
+                    f"The model produced an unparseable tool call {MAX_MALFORMED_TOOL_RETRIES + 1} times in a row.",
+                    ErrorKind.MALFORMED,
+                ),
             )
-        g.malformed_tool_retried = True
+        g.malformed_tool_retries += 1
         return Continue(
             TransitionReason.MALFORMED_TOOL_USE_RETRY,
             extra=[nudges.meta(nudges.malformed_tool_nudge())],

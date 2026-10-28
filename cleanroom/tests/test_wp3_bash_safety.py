@@ -285,3 +285,22 @@ def test_mounted_drive_prompt_can_be_disabled():
     assert check("rm -rf /Volumes/Backup/Photos").behavior == "ask"
     off = check_bash("rm -rf /Volumes/Backup/Photos", PermissionContext(), cwd=CWD, home=HOME, env=env)
     assert off.behavior != "ask" or not isinstance(off.reason, SafetyCheckReason)
+
+
+# ---------------------------------------------------------------- syntax errors (R16c, 2.1.309)
+
+
+@pytest.mark.parametrize("cmd", ["echo 'unterminated", "rm -rf `echo /", "ls &&", "cat >", 'echo "$(ls"'])
+def test_syntax_error_is_dangerous_removal_check(cmd):
+    ast = parse_shell(cmd)
+    assert ast.kind == "too-complex" and ast.syntax_error, cmd
+    d = check(cmd)
+    assert d.behavior == "ask" and isinstance(d.reason, SafetyCheckReason)
+    assert d.reason.circuit_breaker == "dangerousRemoval" and not d.reason.classifier_approvable
+    assert breaker("dangerousRemoval").bypass_immune  # prompts even in bypass (04 §2.4)
+
+
+@pytest.mark.parametrize("cmd", ["cat <<EOF\nhi\nEOF", "if true; then ls; fi", "echo $((1+2))", "f() { ls; }"])
+def test_valid_but_unmodelled_syntax_stays_too_complex(cmd):
+    assert not parse_shell(cmd).syntax_error
+    assert check(cmd).behavior == "passthrough"

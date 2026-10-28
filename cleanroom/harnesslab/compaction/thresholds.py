@@ -2,7 +2,9 @@
 
 Implements spec 05 §2.2, R5 + §4.10 (window precedence: ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``
 clamped to [100k, 1M] > ``modelSettings.<canonical model>.autoCompactWindow`` >
-top-level ``autoCompactWindow`` (each ``"auto"`` or a token count in [100k, 1M]) >
+top-level ``autoCompactWindow`` (per model ``"auto"`` or a token count in [100k, 1M]; top
+level a token count only - 2.1.309 correction - so a top-level ``"auto"`` is ignored with a
+debug log) >
 server > experiment > model default > advertised; a conservative window for models
 the client cannot vouch for unless ``CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT``),
 R5a (a subagent definition's ``autoCompactWindow`` is a ceiling unless the env var won), R6 + §4.1 (levels from the effective window:
@@ -33,6 +35,7 @@ Design choices (spec silent):
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -48,6 +51,8 @@ PRECOMPUTE_FRAC = 0.20
 WINDOW_ENV_MIN = 100_000
 WINDOW_ENV_MAX = 1_000_000
 DEFAULT_WINDOW = 200_000
+log = logging.getLogger(__name__)
+
 UNKNOWN_MODEL_WINDOW = 128_000  # design choice: 05 R5 says "conservative", without a number
 
 
@@ -112,6 +117,8 @@ def _settings_window(settings: Settings, model_id: str) -> int | None:
     s = settings.get("autoCompactWindow")
     if isinstance(s, Mapping):  # legacy mapping form
         return _positive_int(s.get(model_id)) or _positive_int(s.get("default"))
+    if s is not None and _positive_int(s) is None:
+        log.debug("top-level autoCompactWindow must be a token count; ignoring %r", s)  # 05 R5
     return _window_setting(s)
 
 

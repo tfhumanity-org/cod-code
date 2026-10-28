@@ -2,6 +2,8 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 
+> Reference version: CLI 2.1.309 (first written against 2.1.295; changed items are marked "(changed in 2.1.3xx)" or "(since 2.1.29x)").
+
 ---
 
 ## 1. Purpose & scope
@@ -124,12 +126,12 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 
 ### Token accounting
 - **R1** The live token count MUST be anchored on the most recent assistant message carrying real API usage (input + cache-read + cache-creation + output), plus a character-based estimate of every row after it. A compact boundary resets the anchor to zero. *Confidence: observed.*
-- **R2** The estimator SHOULD be `round(len(text) / bytes_per_token)` with 4 bytes/token by default, 3 for some model families, 2 for JSON/JSONL content; each image counts as 2000 tokens. *Observed.*
+- **R2** The estimator SHOULD be `round(len(text) / bytes_per_token)` with 4 bytes/token by default, 3 for some model families, 2 for JSON/JSONL/JSONC content; each image counts as 2000 tokens. A `document` block (for example a PDF) also counts a flat 2000 tokens, unless it carries a text or content source, in which case it is estimated from that text, with the document title's file extension choosing the bytes-per-token ratio (correction: earlier revisions said only images were flat-rated and did not list JSONC). *Observed.*
 - **R3** Tokens reported as cleared by server-side tool-use clearing in the previous response MUST be accounted for so that the client does not double count. *Observed.*
 - **R4** A "large turn" flag SHOULD be raised when the last assistant usage exceeds 200,000 tokens. *Observed.*
 
 ### Window resolution
-- **R5** The window MUST be resolved with this precedence: (1) env `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, clamped to [100k, 1M]; (2) user setting: `modelSettings.<canonical model>.autoCompactWindow` for the current model, falling back to the top-level `autoCompactWindow`; each takes `"auto"` or a token count in [100k, 1M], and the per-model key also matches dated, `[1m]`, Bedrock and Vertex spellings of the same model; (3) server-delivered client configuration; (4) experiment configuration; (5) model default (models billed differently above 200k are clamped to 200k; some large-window models default to a smaller window on certain surfaces); (6) the model's advertised context window. A model whose window the client cannot vouch for (for example a model alias that only a custom `ANTHROPIC_BASE_URL` gateway understands) gets a conservative "unknown-model" window so that compaction fires before the server rejects the prompt; `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` turns this off (fixed in 2.1.299: such sessions used to fail near 200k with a failed automatic compaction). *Observed (setting keys and unknown-model enforcement observed in 2.1.304; the 2.1.299 fix: observed (changelog)).*
+- **R5** The window MUST be resolved with this precedence: (1) env `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, clamped to [100k, 1M]; (2) user setting: `modelSettings.<canonical model>.autoCompactWindow` for the current model, falling back to the top-level `autoCompactWindow`; the per-model key takes `"auto"` or a token count in [100k, 1M], while the top-level key takes only a token count in that range (correction: earlier revisions said both accept `"auto"`); the per-model key also matches dated, `[1m]`, Bedrock and Vertex spellings of the same model, and since 2.1.305 it (like per-model `/effort`) also matches when the model name differs from a `modelOverrides` value only by letter case or a `[1m]` tag (the match lower-cases and strips the tag); (3) server-delivered client configuration; (4) experiment configuration; (5) model default (models billed differently above 200k are clamped to 200k; some large-window models default to a smaller window on certain surfaces); (6) the model's advertised context window. A model whose window the client cannot vouch for (for example a model alias that only a custom `ANTHROPIC_BASE_URL` gateway understands) gets a conservative "unknown-model" window so that compaction fires before the server rejects the prompt; `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` turns this off (fixed in 2.1.299: such sessions used to fail near 200k with a failed automatic compaction). *Observed (setting keys and unknown-model enforcement observed in 2.1.304; top-level schema and `modelOverrides` matching observed in 2.1.309; the 2.1.299 and 2.1.305 dates: observed (changelog)).*
 - **R5a Subagent window ceiling** (since 2.1.296). An agent definition MAY set `autoCompactWindow` in its frontmatter or in `--agents` JSON. For that agent it acts as a **ceiling** around the R5 chain: if the env override won, it stands; otherwise the window is `min(resolved window, ceiling)`. A subagent can therefore compact earlier than the main thread. *Observed.*
 - **R5b `/autocompact` command.** `/autocompact [auto|<tokens>]` sets how full the context gets before auto-compaction by writing the current model's `modelSettings.<model>.autoCompactWindow` in user settings; `auto` restores the default. It also works non-interactively and from the SDK. *Observed (present in 2.1.299 and 2.1.304; missing from earlier revisions of this spec).*
 - **R6** Thresholds MUST be computed from the effective window (§4.1). *Observed.*
@@ -141,7 +143,7 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 - **R10** The control loop runs once per turn before the API request (§4.2). *Observed.*
 - **R11** After 3 consecutive compaction failures, auto-compaction MUST be skipped for the rest of the session. *Observed.*
 - **R12** If the fixed prefix (system prompt + tool definitions) alone exceeds the threshold, the harness MUST record that compaction cannot help, rather than loop. *Observed.*
-- **R13** Thrash breaker: if context refills to the threshold within fewer than 3 turns after a compaction, 3 times in a row, auto-compaction MUST stop and the user MUST be shown an actionable message (a file or tool output is probably too large; read smaller pieces or clear the session). *Observed.*
+- **R13** Thrash breaker: if context refills to the threshold within fewer than 3 turns after a compaction, 3 times in a row, auto-compaction MUST stop and the user MUST be shown an actionable message (a file or tool output is probably too large; read smaller pieces or clear the session). A turn heavy with PDF pages, images or other bulky tool output MUST NOT set off the breaker by mistake (fixed in 2.1.307); the constants are unchanged. *Observed (2.1.307 fix: observed (changelog); mechanism not traced).*
 - **R14** If the transcript's preferred model has a larger window than the current one and the current state is `blocked`, the harness MAY compact using the larger-window model. Since 2.1.301, switching to a model with a smaller window than the conversation needs MUST first summarize the conversation with the *previous* (larger-window) model, and MUST ask before spending usage credits on that summary. When a gateway reports back a model name other than the one asked for, compaction MUST NOT repeat endlessly (fixed in 2.1.301). *Observed (2.1.301 behaviour: observed (changelog); exact trigger not traced).*
 - **R15** If the auto-permission classifier's own context overflows, the harness MUST force a compaction and inject a high-priority reminder asking the model to re-issue the tool calls that were dropped. Since 2.1.302 this also applies when the classifier runs server-side: if the transcript outgrows what the safety classifier accepts, the session is compacted rather than having each checked call refused. *Observed (server-side case: observed (changelog)).*
 - **R15a** Stopping a turn while a compaction is in progress MUST NOT leave the session in a prompt-too-long state (fixed in 2.1.302). *Observed (changelog).*
@@ -149,8 +151,8 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 ### Full compaction
 - **R16** PreCompact hooks MUST run first with trigger `auto|manual`; a hook MAY block compaction or contribute extra instructions, which are merged with any user-supplied `/compact <instructions>`. *Observed.*
 - **R17** The summary request MUST forbid tool use (a text-only preamble plus a closing reminder) and SHOULD be sent as a cache-sharing fork (§4.3). A cold fallback MUST exist. *Observed.*
-- **R18** If the summary call itself overflows, the harness MUST drop the oldest API rounds and retry, up to 3 attempts (§4.4). *Observed.*
-- **R19** The summarizer's reasoning scratch section MUST be stripped from the final summary; the summary section is labelled and wrapped into a continuation message that points to the on-disk transcript path. Since 2.1.304 the continuation message also MUST carry a `<tools-used-before-summary>` element listing the sorted, de-duplicated names of every tool (client and server tools) called before the compaction. The list accumulates across successive compactions by merging the names from the previous summary's element, and the element is always present (empty when no tools were used). The UI renders it as a short "tools called before this summary" line. *Observed.*
+- **R18** If the summary call itself overflows, the harness MUST drop the oldest API rounds and retry, up to 3 attempts (§4.4). When rounds were dropped this way, the continuation message (R19) MUST state that the opening stretch of the session did not fit and is absent from the summary, and that if the task depends on it the model should say so plainly rather than guess. In local sessions the note adds that the full transcript still holds that part. Since 2.1.305 cloud sessions and agent-team teammates get this note too; before, they did not (correction: the note itself predates 2.1.304 and was missing from earlier revisions). *Observed (2.1.305 coverage: observed (changelog)).*
+- **R19** The summarizer's reasoning scratch section MUST be stripped from the final summary; the summary section is labelled and wrapped into a continuation message that points to the on-disk transcript path. Since 2.1.304 the continuation message also MUST carry a `<tools-used-before-summary>` element listing the sorted, de-duplicated names of every tool (client and server tools) called before the compaction. The list accumulates across successive compactions by merging the names from the previous summary's element, and the element is always present (empty when no tools were used). The UI renders it as a short "tools called before this summary" line. The continuation message MAY also open with a data-not-instructions note when the summarized conversation held Artifact content written by other people: the summary may restate that content, and the model must treat it as data. In remote mode the transcript-path pointer is left out (correction: both present since at least 2.1.295, missing from earlier revisions). *Observed.*
 - **R20** For automatic/reactive compaction, the continuation message MUST instruct the model to resume the work directly without asking the user questions, acknowledging the summary or recapping. *Observed (paraphrased).*
 - **R21** After summarizing: snapshot and clear the read-file cache; rebuild post-compaction attachments (§4.5); write a compact boundary row; fire SessionStart hooks with source `compact`; then PostCompact hooks. *Observed.*
 - **R22** The resulting message list MUST be ordered: boundary, summary (flagged as compact summary and transcript-visible only), kept messages, re-injected attachments, hook results. *Observed.*
@@ -164,7 +166,7 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 
 ### Reactive / partial / precompute / idle
 - **R26** Reactive compaction MUST group messages into API rounds and summarize only the oldest rounds, keeping the most recent rounds verbatim, sized from the server-reported overflow gap; the kept tail MUST be labelled as verbatim and unseen by the summarizer. The summary MUST be written so the model continues without follow-up questions. *Observed.*
-- **R27** Reactive compaction is used on a real prompt-too-long error, on manual compaction with no custom instructions, or when auto is routed reactively. *Observed.*
+- **R27** Reactive compaction is used on a real prompt-too-long error, on manual compaction with no custom instructions, or when auto is routed reactively. "Real" means classified from the API error itself: in sessions with many MCP tools another API error used to be reported as prompt-too-long and trigger a needless compaction (fixed in 2.1.306; see spec 01 R26). *Observed (2.1.306 fix: observed (changelog)).*
 - **R28** Partial compaction ("summarize from here" / "summarize up to here") MUST use a variant prompt that tells the summarizer which portion it covers and where the summary will be placed; an optional user note is appended as context; `preservedSegment` records the kept rows. *Observed.*
 - **R29** Precompute (setting `precomputeCompactionEnabled`): once tokens pass the precompute line, a background fork SHOULD compute the summary in advance, persist it to a sidecar, and swap it in when the threshold is hit, unless the conversation head changed. *Observed; validity rules partly inferred.*
 - **R30** Idle compaction (changed in 2.1.299 and 2.1.304). Preconditions: the last request used a 1-hour cache TTL, the session holds ≥200k tokens (configurable floor ≥100k via `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`), and the prefix is unchanged.
@@ -172,7 +174,7 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
   - **Compact before expiry:** a timer SHOULD compact at a fraction of the remaining TTL while the cache is still warm (about 54 minutes into the hour). The fraction is remotely tunable, clamped to [0.5, 0.95], default 0.9.
   - **Compact on return** (since 2.1.304): instead of compacting on the timer, the summary is precomputed while idle and swapped in when the user returns after the hour. This requires precompute compaction and swap support.
   - The attempt MUST be refused when the rate-limit status is not allowed, when the timer fired more than 60 s late or the cache is already cold, when the prefix changed, when the TTL is not one hour, when the session is below the floor, or when a newer request has been made.
-  - After either kind, the user sees a notice saying the conversation was compacted while idle (or using a summary written while they were away), which also says how to turn it off with `idleCompaction: false`.
+  - After either kind, the user sees a notice saying the conversation was compacted while idle (or, for compact on return, using a summary written while they were away; the wording changed slightly by 2.1.309), which also says how to turn it off with `idleCompaction: false`.
   - `/config` shows an "Idle compaction" toggle (since 2.1.302), only when the remote mode compacts and the effective value comes from user settings or the default.
 
   *Observed (2.1.299 rollout: observed (changelog)).*
@@ -187,6 +189,7 @@ Backups live at `<configDir>/file-history/<sessionId>/<hex16(sha256(abs_path))>@
 ### Transcript storage
 - **R36** `parentUuid` is the previous non-progress row, except that a tool_result row parents to its issuing assistant row, which permits parallel branches. *Observed.*
 - **R36a Request snapshots and media in transcripts.** Since 2.1.300, local transcripts also record each API request's system prompt, tools and parameters, so a shared transcript can reproduce a request exactly; this makes transcripts more sensitive to share. Since 2.1.299, the bytes of @-mentioned PDFs are no longer stored in the transcript. *Observed (changelog; the snapshot rows existed earlier, so this is probably a default change, inferred).*
+- **R36b** Subagent transcript rows for streamed responses MUST record the real token usage and stop reason from the closing delta (spec 01 R50); they used to record placeholder usage and an empty stop reason (fixed in 2.1.307). This matters because R1 anchors on real usage when such a transcript is resumed (inferred). *Observed (changelog).*
 - **R37** Metadata rows (title, tag, last-prompt `{leafUuid}`) MUST be re-appended at the file tail so a session picker can read only the first and last 64 KiB. *Observed.*
 - **R38** Transcript GC: after a boundary is followed by a real message, a rewrite MAY be requested; it keeps rows after the last boundary, the preserved segment, any rows referenced as dangling parents, and the latest last-wins metadata. It runs only when the file is ≥5 MiB, with a backstop every 20 MiB appended, doubling up to 160 MiB if a rewrite saves <10%. Local GC MAY be opt-in (`CLAUDE_CODE_TRANSCRIPT_LOCAL_GC`). *Observed.*
 - **R39** Persistence MUST be disabled by `--no-session-persistence`, `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, or a nested-session marker. *Observed.*
@@ -307,6 +310,7 @@ def ptl_retry(rounds, call):
             if e.token_gap: rounds = drop_oldest_until(rounds, freed >= e.token_gap)
             else:           rounds = rounds[ceil(len(rounds) * 0.2):]
             rounds = [truncation_marker()] + rounds     # marks earlier history as cut
+            head_truncated = True                       # R18: continuation tells the model the oldest part is not covered
     raise CompactError
 ```
 
@@ -478,8 +482,8 @@ def on_idle(session, mode, now):
 | Block buffer | 3,000 |
 | Precompute fraction | 20% of effective |
 | Large-turn flag | 200,000 |
-| Image token estimate | 2,000 |
-| Bytes/token | 4 default; 3 some families; 2 JSON |
+| Image / document token estimate | 2,000 (documents with a text source are estimated from their text) |
+| Bytes/token | 4 default; 3 some families; 2 JSON, JSONL, JSONC |
 | Window env clamp | [100,000, 1,000,000] |
 | Failure breaker | 3 consecutive |
 | Thrash breaker | refill in <3 turns, 3 times |
@@ -491,7 +495,7 @@ def on_idle(session, mode, now):
 | Micro-compaction | keep 5; min savings 20k |
 | Context hint | target 75k; enable when ≥20k clearable; retry on 422/424 |
 | Idle compaction | 1h TTL; ≥200k tokens (floor 100k); fire at 90% of remaining TTL (remotely tunable, clamped 0.5–0.95); refuse if timer >60 s late; enabled server-side, opt-out only |
-| Auto-compact window setting | `"auto"` or 100,000–1,000,000 tokens, top-level or per model |
+| Auto-compact window setting | per model: `"auto"` or 100,000–1,000,000 tokens; top level: 100,000–1,000,000 tokens only |
 | Side question timeout (non-interactive) | 11 min (660,000 ms) |
 | Picker window | 64 KiB head/tail |
 | GC | min file 5 MiB; backstop 20 MiB → doubling to 160 MiB if <10% saved |
@@ -537,6 +541,8 @@ def on_idle(session, mode, now):
 15. **T15 Precompute while idle, swap on return.** When a long cache TTL is about to lapse during a pause, write the summary in the background and apply it only when the user comes back, so no work is spent on sessions that are never resumed and the user does not wait for summarization.
 16. **T16 Make rewind clean up side effects it can reach.** When rewinding past a point, stop background tasks started after it, withdraw their pending notifications and drop queued re-runs, so the rewound conversation is not disturbed by work from the abandoned branch.
 17. **T17 Ship server-rolled defaults with a local opt-out.** For behaviour enabled by remote rollout, give users a setting that can only turn it off, explain the opt-out in the notice the feature shows, and surface the toggle in the settings UI only where the feature is live.
+18. **T18 Admit what the summary does not cover.** When the summarizer had to drop the oldest history to fit, say so in the continuation message, point to where the full record lives, and tell the agent to state the gap rather than guess. Deliver the same note on every surface (local, cloud, teammates).
+19. **T19 Match per-model settings on the model's identity, not its spelling.** Normalise case, context-size tags and override aliases before looking up per-model settings, so a renamed or tagged model does not silently lose its configuration.
 
 ---
 
@@ -552,3 +558,4 @@ def on_idle(session, mode, now):
 - The exact trigger for summarizing with the previous model on a smaller-window switch (R14), and the remote rollout state of idle compaction modes per account, were not traced.
 - The conservative window applied to unknown models (R5) was not quantified.
 - Whether the per-request transcript snapshots (R36a) are on by default for every session, or only for some entrypoints, is inferred.
+- Version tags 2.1.305–2.1.307 come from the changelog bundled in 2.1.309; no 2.1.304 code was compared directly. Nothing in this area changed between 2.1.308 and 2.1.309. How the thrash-breaker fix of 2.1.307 (R13) works was not traced.

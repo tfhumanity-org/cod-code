@@ -10,6 +10,11 @@ git), R15 (prefix suggestions from declarative command specs, depth <= 2, <= 10
 steps, no model call), R16 (``dangerousRemoval`` safety check), R17 (sed
 write/execute commands, process substitution -> ask). Also used by
 ``tools.builtin.bash`` for ``is_read_only`` / concurrency safety (03 R43).
+R16c (2.1.309): a too-complex command whose parse hit a *syntax error* (unterminated
+quote or backtick, unbalanced parentheses, a missing command or redirect target)
+becomes a ``dangerousRemoval`` safety check that the classifier may
+not approve, instead of an ordinary too-complex passthrough; constructs that are valid
+but unmodelled (here-documents, control structures, arithmetic) stay too complex.
 Takeaway 04#T4 ("deterministic checks first").
 
 How the parser works (design choice, see WORKPLAN G8)
@@ -237,6 +242,7 @@ class ShellAst:
     has_process_substitution: bool = False
     has_unquoted_expansion: bool = False
     reason: str = ""
+    syntax_error: bool = False  # 04 R16c: the parse itself failed, not just unmodelled syntax
 
     def has(self, name: str) -> bool:
         return any(c.name == name for c in self.commands)
@@ -247,6 +253,10 @@ class ShellAst:
 
 class _TooComplex(Exception):
     pass
+
+
+class _SyntaxError(_TooComplex):
+    """The command does not parse at all (04 R16c)."""
 
 
 @dataclass
@@ -271,7 +281,7 @@ def _skip_balanced(s: str, i: int) -> int:
         if c == "'":
             j = s.find("'", i + 1)
             if j < 0:
-                raise _TooComplex("unterminated quote")
+                raise _SyntaxError("unterminated quote")
             i = j + 1
             continue
         if c == '"':
@@ -284,7 +294,7 @@ def _skip_balanced(s: str, i: int) -> int:
             if depth == 0:
                 return i + 1
         i += 1
-    raise _TooComplex("unbalanced parentheses")
+    raise _SyntaxError("unbalanced parentheses")
 
 
 def _skip_double(s: str, i: int) -> int:
@@ -301,7 +311,7 @@ def _skip_double(s: str, i: int) -> int:
             i = _skip_balanced(s, i + 1)
             continue
         i += 1
-    raise _TooComplex("unterminated quote")
+    raise _SyntaxError("unterminated quote")
 
 
 def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
@@ -329,7 +339,7 @@ def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
     def end_segment(op: str, at: int, width: int) -> None:
         end_word()
         if pending_redirect is not None:
-            raise _TooComplex("redirect without target")
+            raise _SyntaxError("redirect without target")
         segs[-1].end = at
         ops.append(op)
         segs.append(_Seg(start=at + width))
@@ -343,7 +353,7 @@ def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
         if c == "'":
             j = s.find("'", i + 1)
             if j < 0:
-                raise _TooComplex("unterminated quote")
+                raise _SyntaxError("unterminated quote")
             word.append(s[i : j + 1])
             i = j + 1
             continue
@@ -359,7 +369,7 @@ def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
         if c == "`":
             j = s.find("`", i + 1)
             if j < 0:
-                raise _TooComplex("unterminated backtick")
+                raise _SyntaxError("unterminated backtick")
             ast.has_command_substitution = True
             segs[-1].has_substitution = True
             word.append(s[i : j + 1])
@@ -404,7 +414,7 @@ def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
             continue
         if c == "(":
             if word:
-                raise _TooComplex("unexpected '('")
+                raise _TooComplex("unexpected '('")  # function definitions and arrays are valid, just unmodelled
             ast.has_subshell = True
             if segs[-1].words:
                 end_segment(";", i, 1)
@@ -443,7 +453,7 @@ def _scan(cmd: str, ast: ShellAst) -> tuple[list[_Seg], list[str]]:
             i += 1
     end_word()
     if pending_redirect is not None:
-        raise _TooComplex("redirect without target")
+        raise _SyntaxError("redirect without target")
     segs[-1].end = len(s)
     return segs, ops
 
@@ -462,12 +472,12 @@ def parse_shell(cmd: str) -> ShellAst:
                 op_before = ops[idx - 1] if idx > 0 else None
                 binary = ("&&", "||", "|", "|&")
                 if (op_after in binary or op_before in binary) and not ast.has_subshell:
-                    raise _TooComplex("missing command")
+                    raise _SyntaxError("missing command")
                 continue
             try:
                 argv = shlex.split(" ".join(seg.words), posix=True) if seg.words else []
             except ValueError as e:
-                raise _TooComplex(str(e)) from e
+                raise _SyntaxError(str(e)) from e
             env: dict[str, str] = {}
             n = 0
             while n < len(argv) and _ASSIGN.match(argv[n]):
@@ -503,6 +513,7 @@ def parse_shell(cmd: str) -> ShellAst:
             has_command_substitution=ast.has_command_substitution,
             has_process_substitution=ast.has_process_substitution,
             has_subshell=ast.has_subshell,
+            syntax_error=isinstance(e, _SyntaxError),
         )
     return ast
 
@@ -788,6 +799,15 @@ def check_bash(
     read-only (allow) -> allow rule (allow) -> passthrough.
     """
     ast = parse_shell(cmd)
+    if ast.kind != "ok" and ast.syntax_error:  # 04 R16c (2.1.309)
+        return Decision.ask(
+            SafetyCheckReason(
+                f"The command could not be parsed ({ast.reason}), so it could not be checked for dangerous "
+                "removals: the shell might read it differently from how it was parsed.",
+                classifier_approvable=False,
+                circuit_breaker="dangerousRemoval",
+            )
+        )
     if ast.kind != "ok":
         return Decision.passthrough(OtherReason(f"command too complex to analyse ({ast.reason})"))
     subs = ast.commands

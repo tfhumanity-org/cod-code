@@ -2,7 +2,7 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 >
-> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section. Computer use changed little in this release.
+> Reference version: desktop app 4.29.0, bundling CLI 2.1.309 (first written against desktop 2.31226.1 / CLI 2.1.295; previously refreshed against desktop 3.1623.0 / CLI 2.1.304). Changed items are marked "(changed in desktop 3.x)" or "(changed by desktop 4.29.0)"; new items carry suffix IDs or are appended at the end of their section. Computer use is essentially unchanged in 4.29.0: screenshot sizing (28 px/token, 1568 px / 1568 tokens, JPEG 0.75), the app-zoom and app-focus tools, the user-in-app and window-cannot-be-raised refusals, the full-control preference short-circuit, the auto-unhide and background-mode defaults, scheduled-task allowed-app and grant-flag lists and the 15 min emergency stop were all re-checked and hold. The one change is R2.3a.
 
 ---
 
@@ -123,6 +123,7 @@ Tier order `read(0) < click(1) < full(2)`. Capability kinds: `mouse_position` (a
 - **R2.1** Names MUST be resolved case-insensitively against installed and running apps (prefer system app folder; special-case the file manager). Unknown names return edit-distance suggestions. If **any** name fails, the whole request fails with no dialog; if the app index was incomplete, suggest the explicit app-mention path.
 - **R2.2** Requests for the agent's own host app MUST be refused permanently (would let the model change its own permissions).
 - **R2.3** Auto-deny: user deny list (settings), a fixed policy deny list of media/DRM apps and some content sites by name substring, and any bundle id beginning with `<`.
+- **R2.3a Remotely extended deny list (changed by desktop 4.29.0).** The effective deny list MUST be the union of the user's denied bundle ids and a deny list delivered by remote configuration. Malformed remote entries MUST be ignored with a warning rather than failing the request. So the policy deny list in R2.3 is not fixed at build time. Confidence: observed.
 - **R2.4** A wildcard "all apps" grant MUST only be constructible with a non-empty policy deny list (construction otherwise is a programming error).
 - **R2.5** A requested tier MAY only be lowered to the category tier, never raised.
 - **R2.6 First-request friction**: the first request for a browser or terminal returns an explanatory warning instead of a dialog, telling the model to retry in the same turn only if truly needed.
@@ -400,3 +401,4 @@ Return the JPEG plus ≤15 actionable elements (buttons, text fields, links, …
 - Window halo is wired but disabled; intent unknown.
 - *(desktop 3.x)* Watch/record is gated off by default and its newer mechanics were not specified. Windows and Linux executors, and remote computer use, are behind per-platform gates and are not covered.
 - *(desktop 3.x)* R6.5 (classifier handling in bypass/auto modes) was not re-verified for 3.x.
+- *(desktop 4.29.0)* No build between 3.1623.0 and 4.29.0 was examined, so R2.3a may have landed anywhere in that range. The contents of the remote deny list are not known.

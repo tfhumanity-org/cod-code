@@ -1,7 +1,7 @@
 # 05 — Tools and long-running work
 
-> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
-> Citations point into `spec/`: `[03 R17]` = requirement R17 of `spec/03-*.md`; `[03#T3]` = takeaway T3; `[03 §4.2]` = section 4.2; `[Δ38]` = item 38 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of Claude Code CLI **2.1.309** (desktop app 4.29.0) and may change in later builds.
+> Citations point into `spec/`: `[03 R17]` = requirement R17 of `spec/03-*.md`; `[03#T3]` = takeaway T3; `[03 §4.2]` = section 4.2; `[Δ38]` = item 38 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 > **TL;DR**
 > - **Ask for independent reads and searches together.** Read-only calls run in parallel, up to 10 at once. Anything that writes runs serially, in order [03 R9–R14] [01 R10].
@@ -21,6 +21,7 @@ Tools start **while the model is still streaming**. A call is queued as soon as 
 - **Bash is concurrency-safe exactly when its command is provably read-only** (`git status`, `ls`, `cat`…). Anything else is serial [03 R43] [03#T1].
 - An unsafe call blocks everything queued after it. Results always come back in the original order [03 R11].
 - Parallelism is capped at 10 (`CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY`) [01 R10].
+- **A tool call that can't be parsed at all is retried twice** (since 2.1.307; it used to be once), with a nudge to emit the call again. The third unparseable call in a row ends the turn [03 R2a] [01 R30]. If a turn ends that way, rephrase or split the request rather than repeating it (inferred).
 
 **What to do:**
 - Phrase requests so independent lookups can happen together, e.g. "read the handler, its test and the router, then propose the change". Interleaving a write between reads serialises everything after it.
@@ -93,6 +94,8 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 - **Compound `cd` + git forces a permission prompt.** This covers more than one `cd`, `cd` followed by git, and creating git-internal dirs then running git [04 R14]. Prefer running from the repo root, or `git -C <dir>` (inferred), to avoid needless prompts.
 - **Deleting a path that is only known at run time needs a human.** That covers `rm -rf "$DIR"` with a possibly-empty variable, or a path taken from a command's output [Δ28] [04 R16]. Write literal paths in scripts the agent runs.
 - **Commands with control characters are rejected** [03 R44].
+- **`sed -i` is just a shell command now.** Through 2.1.308 an in-place `sed` edit was previewed as a diff and applied with a base-hash check; since 2.1.309 it runs as an ordinary command under the normal shell safety rules, and like any shell write it isn't tracked by the read ledger [03 R45]. If you want reviewable edits, ask for Edit rather than `sed -i` (inferred).
+- **A full disk is diagnosed, not hidden.** When a command fails because the volume holding the harness's temp directory is out of space, over quota or out of inodes, the result says so, warns that the command may not have run or its output was lost, and suggests pointing `CLAUDE_CODE_TMPDIR` at another volume. The agent is told to ask you before deleting anything to free space [03 R41b] [03#T16]. If your home volume is tight, set `CLAUDE_CODE_TMPDIR` up front (inferred).
 - The `description` field on Bash exists for *you*, the approver. It should state intent, not echo the command [03 R47].
 - On native builds, `find`, `grep` and `rg` may be shadowed by bundled fast equivalents, and the Glob/Grep tools are dropped in favour of them [03 R37]. If an exotic GNU flag behaves oddly, that's why.
 
@@ -155,15 +158,18 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 
 **MCP limits to know.**
 - Output is capped at **25,000 tokens** (`MAX_MCP_OUTPUT_TOKENS`), with a footer telling the agent to paginate or filter [07 R23] [07 §4.5]. `ENABLE_MCP_LARGE_OUTPUT_FILES` spills large outputs to files instead.
-- Descriptions, and server instructions sent up front, are capped at **4,096 chars** by default (16,384 on a first-party path; it was 2,048) via `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` [07 R18]. Anthropic's own first-party servers aren't cut [07 R18]. If you write an MCP server, put the key "when to use" text in the first couple of sentences (inferred).
+- Tool descriptions, and server instructions sent up front, are capped at **4,096 chars** by default (it was 2,048) via `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`. Tools loaded later through tool search get **16,384** [07 R18]. (Earlier revisions of this guide tied 16,384 to a "first-party path"; that was wrong.) Anthropic's own first-party servers aren't cut at all, which is a separate exemption [07 R18]. If you write an MCP server, put the key "when to use" text in the first couple of sentences (inferred).
 - A server tool can end the agent's turn through result metadata. The blockable form still runs your Stop hooks, which can keep the turn going [07 R18a] [01 R7a].
 - Idle timeout is 30 min for stdio servers and 5 min for remote ones. An interrupted call reports **"outcome unknown, verify before retrying"** [07 R21–R22]. Treat it that way yourself.
+- **Mark idempotent tools.** When an HTTP MCP session expires or its connection drops mid-call, the client recovers the session and retries once, but if the call may already have reached the server it retries only read-only tools or tools that declare `annotations.idempotentHint: true`. Anything else fails as "may have run" (since 2.1.307; this fixed calls being sent twice) [07 R22a] [07#T18]. If you write an MCP server, set `idempotentHint` on every tool that's safe to repeat, and leave it off tools with side effects.
 
 ## 8. Networks, gateways and unattended runs
 
 - **Request bodies are gzip-compressed by default** on the first-party API (bodies of 4,096 chars or more). Compression is skipped behind an HTTP proxy, a unix socket, mTLS or a custom CA, and it switches itself off for the process if the server rejects a compressed body. `CLAUDE_CODE_GZIP_REQUEST_BODIES=0` disables it, `=1` forces it, and `CLAUDE_CODE_GZIP_REQUEST_BODY_LEVEL` (1–9) sets the level [01 R58a]. If a corporate middlebox mangles requests, try `=0` first (inferred).
-- **Idle stream timeouts.** First-party traffic aborts a silent byte stream after 180 s. Behind a custom `ANTHROPIC_BASE_URL` or a third-party provider the limit is at least 300 s, since 2.1.299. `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` overrides both, clamped to 10 s – 30 min [01 R13]. Raise it for a slow gateway rather than disabling the watchdog (inferred).
+- **Idle stream timeouts.** First-party traffic aborts a silent byte stream after 180 s. Behind a custom `ANTHROPIC_BASE_URL` or a third-party provider the limit is at least 300 s, since 2.1.299. `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` overrides both, clamped to 10 s – 30 min [01 R13]. Raise it for a slow gateway rather than disabling the watchdog (inferred). The separate first-byte timeout (`CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, 10 s – 30 min) now applies on every transport, including sessions routed through the Claude apps gateway, where it used to be ignored [01 R13].
+- **Gateways that refuse tool search.** If the endpoint or a gateway refuses the tool-search capability (an HTTP 400 or 422 from whatever sits behind your `ANTHROPIC_BASE_URL`), tool search is latched off for the rest of the process and the request is retried without it, instead of every request failing as before 2.1.305. Once a conversation has run without ToolSearch it stays off until compaction or `/clear`; `ENABLE_TOOL_SEARCH=true` overrides that [01 R25] [01#T18]. If MCP-heavy sessions suddenly cost more prompt space behind a gateway, this is the likely cause (inferred).
 - **Unattended retry mode and usage limits.** In persistent retry mode (`CLAUDE_CODE_RETRY_WATCHDOG`), `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS` caps the total time spent sleeping on hard usage limits; unset means unlimited. If the reset is further away than what's left of the budget, the request fails at once, unless overage is allowed, in which case it waits a short while and retries [01 R18a] [01#T14]. `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` bounds the total wait overall, and every single wait is capped at 6 h [01 R18]. Set both for overnight jobs so a usage limit can't park a run for a day (inferred).
+- **Wake early when a usage limit lifts.** `CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS` (1 min – 3 h; unset = off) makes a long usage-limit sleep send a small probe on a backed-off schedule and resume as soon as the limit is lifted, rather than sleeping to the advertised reset. Ambiguous answers count as "still limited", and probes are sent only for first-party traffic with a subscriber login [01 R18b] [01#T17]. Time slept still counts against the usage-limit budget above.
 
 ## Gotchas
 
@@ -174,7 +180,7 @@ There is **no persistent shell process**. Each command runs in a new shell that 
 - **Monitor kills noisy sources** after 30 s of rate-limited output [06 §4.6].
 - **`sleep 30 && check` is rejected outright** [03 R42], and so are chained shorter sleeps.
 - **Trailing whitespace in `new_string` disappears** outside Markdown files [03 R28].
-- **Shell edits aren't checkpointed** [05 R47]. `sed -i` through the harness is previewed as a diff with a base-hash check [03 R45], but rewind won't undo it.
+- **Shell edits aren't checkpointed** [05 R47]. Since 2.1.309 `sed -i` is no longer previewed as a diff either; it's an ordinary shell write [03 R45], and rewind won't undo it.
 - **Desktop PR work: never ask the agent to poll CI.** The host polls, and the agent is told not to schedule or poll CI itself [08 §3.1].
 - **Legacy-encoded files can't be edited** [03 R33]. Convert them first.
 - **Background processes die 1.5 s after the session exits** [03 R41a].

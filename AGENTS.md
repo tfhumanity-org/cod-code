@@ -36,7 +36,7 @@ tools/extract/              unbun.py (Bun single-file exe → modules), unasar.p
    - Reference mechanics: the file and section.
    - Target code: `path:line`.
 2. **Confidence matters.** Spec requirements are marked "Confidence: observed" (seen in the shipped code) or "inferred". Don't base a high-risk change on an inferred requirement alone, and say so when you rely on one.
-3. **Versions.** The reference is CLI **2.1.304** and desktop **3.1623.0**, macOS arm64, captured 21 October 2026.
+3. **Versions.** The reference is CLI **2.1.309** and desktop **4.29.0**, macOS arm64, captured 28 October 2026.
 4. **Adapt, don't clone.** Recommend a pattern only when it fits the target's intent and scale. "N/A because…" is a valid conclusion.
 5. **Keep it clean.** `spec/` and `cleanroom/` contain no original code or prompt text, so keep it that way. Never add extracted code, quoted prompts, minified identifiers or offsets (see `CLEANROOM.md`). Never edit `cleanroom/` after reading extracted code.
 6. **Don't modify this repo during an audit.** Audit artifacts go in the target's `.harness-audit/`.

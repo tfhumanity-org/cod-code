@@ -5,7 +5,7 @@
 ## What this specification set is
 
 - **Purpose:** a buildable description of a coding-agent harness — an agent engine plus the hosts (terminal, desktop GUI, IDE, SDK) that embed it — expressed as behaviour, data shapes, constants, algorithms and rationale.
-- **Subject:** behaviour observed in a Claude Code CLI build (v2.1.304) and the Claude desktop app (v3.1623.0) on macOS arm64.
+- **Subject:** behaviour observed in a Claude Code CLI build (v2.1.309) and the Claude desktop app (v4.29.0) on macOS arm64.
 - **Status of claims:** each requirement carries "Confidence: observed" (seen directly in shipped artifacts) or "Confidence: inferred".
 - **What it is not:** it contains no original code, prompt wording, internal identifiers or citations. Prompt fragments are described by purpose and required content only; implementers write their own text.
 
@@ -28,6 +28,7 @@ Each spec file follows the same outline: 1 Purpose & scope · 2 Concepts & data 
 | 10 | [computer-use-native](10-computer-use-native.md) | native capture, input injection, AX-first dispatch, OS permissions, indicators, supervised helper |
 | Δ | [CHANGES-2.1.236-to-2.1.295](CHANGES-2.1.236-to-2.1.295.md) | how the harness evolved across 59 builds: 56 behaviour changes with design lessons |
 | Δ2 | [CHANGES-2.1.295-to-2.1.304](CHANGES-2.1.295-to-2.1.304.md) | CLI 2.1.295 → 2.1.304 and desktop 2.31226.1 → 3.1623.0: 66 behaviour changes with design lessons |
+| Δ3 | [CHANGES-2.1.304-to-2.1.309](CHANGES-2.1.304-to-2.1.309.md) | CLI 2.1.304 → 2.1.309 and desktop 3.1623.0 → 4.29.0: 39 behaviour changes with design lessons, plus corrections |
 
 ## Architecture overview
 

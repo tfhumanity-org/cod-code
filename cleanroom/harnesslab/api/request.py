@@ -25,6 +25,15 @@ Design choices (spec silent):
   ``first_party`` (default True), ``fast_mode`` (bool), ``agent_cache_ttl``,
   ``fork_skip_cache_write``, ``resumed``, ``latched_off_betas``.
 * Mid-conversation reminders are always sent user-side (see ``loop.normalize``).
+* 01 R25 tool search (2.1.305): ``tool_search_active`` is off when latched off by a
+  refusal (``ctx.extra["tool_search_latched_off"]``), when ToolSearch is not an enabled
+  tool, or when the conversation already ran without it (sticky
+  ``ctx.extra["ran_without_tool_search"]``, cleared by compaction; ``ENABLE_TOOL_SEARCH``
+  truthy overrides the sticky state). While off, deferred tools go out inline and
+  ToolSearch is left out.
+* 01 R36 (2.1.307): with ``CLAUDE_CODE_DISABLE_1M_CONTEXT`` a ``[1m]`` alias resolves to
+  the plain model (``resolve_model_alias``); ``check_model_switch`` refuses an
+  interactive switch to such an alias.
 """
 
 from __future__ import annotations
@@ -106,6 +115,30 @@ def model_info(model_id: str, env: Mapping[str, str] | None = None) -> ModelInfo
                 supports_adaptive_thinking=False, supports_effort=(), supports_thinking=False,
             )
     return ModelInfo(model_id, context_window=window, supports_fast="opus" in mid)
+
+
+LONG_CONTEXT_TAG = "[1m]"
+
+
+def resolve_model_alias(model_id: str, env: Mapping[str, str]) -> str:
+    """01 R36 (2.1.307): with the long window disabled, ``opus[1m]`` resolves to ``opus``
+    instead of failing as an unknown model."""
+    if env_truthy(env, "CLAUDE_CODE_DISABLE_1M_CONTEXT") and LONG_CONTEXT_TAG in model_id.lower():
+        i = model_id.lower().index(LONG_CONTEXT_TAG)
+        return model_id[:i] + model_id[i + len(LONG_CONTEXT_TAG) :]
+    return model_id
+
+
+def check_model_switch(model_id: str, env: Mapping[str, str]) -> str | None:
+    """01 R36: refusal message for an interactive switch to a ``[1m]`` alias while the
+    long window is off, else ``None``."""
+    if env_truthy(env, "CLAUDE_CODE_DISABLE_1M_CONTEXT") and LONG_CONTEXT_TAG in model_id.lower():
+        plain = resolve_model_alias(model_id, env)
+        return (
+            f"{model_id} needs the long context window, which CLAUDE_CODE_DISABLE_1M_CONTEXT has disabled. "
+            f"Switch to {plain} instead."
+        )
+    return None
 
 
 def resolve_max_tokens(info: ModelInfo, env: Mapping[str, str], override: int | None = None) -> int:
@@ -250,21 +283,73 @@ def _last_user_prompt(state: LoopState) -> str:
     return ""
 
 
+TOOL_SEARCH_NAME = "ToolSearch"
+
+
+def tool_search_active(ctx: SessionContext) -> bool:
+    """01 R25 (2.1.305): may this request rely on tool search (deferred schemas)?"""
+    if ctx.extra.get("tool_search_latched_off"):
+        return False
+    if not any(getattr(t, "name", "") == TOOL_SEARCH_NAME and t.is_enabled(ctx) for t in ctx.tools):
+        ctx.extra["ran_without_tool_search"] = True
+        return False
+    if ctx.extra.get("ran_without_tool_search") and not env_truthy(ctx.env, "ENABLE_TOOL_SEARCH"):
+        return False
+    return True
+
+
+def clear_tool_search_stickiness(ctx: SessionContext) -> None:
+    """01 R25: compaction (or ``/clear``) ends the "ran without ToolSearch" state."""
+    ctx.extra.pop("ran_without_tool_search", None)
+
+
 def tool_schemas(ctx: SessionContext, model_id: str) -> list[dict[str, Any]]:
     """Enabled tools; deferred tools only once discovered via ToolSearch (03 R54).
-    MCP tools whose schema the API rejected go out in bare form (01 R25a)."""
+    MCP tools whose schema the API rejected go out in bare form (01 R25a). With tool
+    search off (01 R25) every tool goes out inline and ToolSearch is left out."""
     from harnesslab.api.retry import quarantined_schema  # same package; lazy to avoid an import cycle
 
     quarantined = set(ctx.extra.get("mcp_schema_quarantine") or ())
+    searching = tool_search_active(ctx)
     out = []
     for t in ctx.tools:
         if not t.is_enabled(ctx):
             continue
-        if getattr(t, "should_defer", False) and not getattr(t, "always_load", False) and t.name not in ctx.discovered_tools:
+        if not searching and t.name == TOOL_SEARCH_NAME:
+            continue
+        if (
+            searching
+            and getattr(t, "should_defer", False)
+            and not getattr(t, "always_load", False)
+            and t.name not in ctx.discovered_tools
+        ):
             continue
         schema = t.api_schema(model_id)
         out.append(quarantined_schema(schema) if t.name in quarantined else schema)
     return out
+
+
+def without_tool_search(req: ModelRequest, ctx: SessionContext) -> ModelRequest:
+    """01 R25: the same request with tool search off - every tool inline, no ToolSearch,
+    and earlier ``tool_reference`` results turned into plain text naming the tool."""
+    msgs = []
+    for m in req.messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            m = {**m, "content": [_dereference(b) for b in content]}
+        msgs.append(m)
+    return req.replace(tools=tool_schemas(ctx, req.model), messages=msgs)
+
+
+def _dereference(block: Any) -> Any:
+    if not isinstance(block, dict):
+        return block
+    if block.get("type") == "tool_reference":
+        return {"type": "text", "text": f"Tool loaded: {block.get('tool_name', '')}"}
+    inner = block.get("content")
+    if block.get("type") == "tool_result" and isinstance(inner, list):
+        return {**block, "content": [_dereference(b) for b in inner]}
+    return block
 
 
 def build_model_request(
@@ -276,7 +361,7 @@ def build_model_request(
 ) -> ModelRequest:
     """Assemble the ``ModelRequest`` for this round (01 R2 step 4)."""
     env = ctx.env
-    model_id = state.model_override or ctx.model_id
+    model_id = resolve_model_alias(state.model_override or ctx.model_id, env)  # 01 R36
     info = model_info(model_id, env)
 
     messages, report = to_api_messages(

@@ -342,3 +342,13 @@ def test_broker_auto_rules_and_scheduled_runs():
     assert d.behavior == "deny" and "human approval" in d.message
     b3.routine_approved.add("Write")
     assert b3(req("/a")).behavior == "allow"
+
+
+def test_set_model_refuses_1m_alias_when_long_window_off(ctx):
+    ctx.env = {"CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}
+    ctx.model_id = "opus"
+    server = HostServer(FakeEngine(ctx), io.StringIO(""), io.StringIO())
+    server.handle_line(encode({"type": "control_request", "request_id": "m", "request": {"subtype": "set_model", "model": "opus[1m]"}}))
+    resp = frames(server.out)[-1]["response"]
+    assert resp["subtype"] == "error" and "CLAUDE_CODE_DISABLE_1M_CONTEXT" in resp["error"]  # 01 R36
+    assert ctx.model_id == "opus"

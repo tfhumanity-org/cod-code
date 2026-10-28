@@ -134,6 +134,20 @@ def test_context_tokens_anchor_and_estimate():
     assert context_tokens([a, boundary, u]) == 100
 
 
+def test_document_and_jsonc_estimates():
+    from harnesslab.tokens import estimate_item_tokens, is_json_file
+    from harnesslab.types import DocumentBlock, block_from_api
+
+    pdf = DocumentBlock("application/pdf", "QUJD" * 10_000)
+    assert estimate_item_tokens(Message.user([pdf])) == 2000  # 05 R2: flat for base64 documents
+    text_doc = DocumentBlock("text/plain", "", text="x" * 4000, title="notes.txt")
+    jsonc_doc = DocumentBlock("text/plain", "", text="x" * 4000, title="settings.JSONC")
+    assert estimate_item_tokens(Message.user([text_doc])) == 1000
+    assert estimate_item_tokens(Message.user([jsonc_doc])) == 2000  # 2 bytes/token for JSONC
+    assert is_json_file("a.jsonl") and is_json_file("a.json") and not is_json_file("a.js") and not is_json_file(None)
+    assert block_from_api(jsonc_doc.to_api()) == jsonc_doc and block_from_api(pdf.to_api()) == pdf
+
+
 def test_loop_state_next_resets_guards_only_on_next_turn():
     s = LoopState(items=[])
     s.guards.output_limit_recoveries = 2

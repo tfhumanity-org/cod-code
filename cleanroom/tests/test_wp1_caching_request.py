@@ -260,3 +260,17 @@ def test_messages_ttl_override_splits_system_and_message_breakpoints(ctx):
     assert req.system[0].cache_control["ttl"] == "1h" and req.system[1].cache_control is None
     assert EXTENDED_TTL_BETA in req.betas  # still sent: the system TTL is 1 h
     assert req.metadata["cache_ttl"] == {"system": "1h", "messages": "5m"}
+
+
+def test_1m_alias_resolves_to_plain_model_when_long_window_off(ctx):
+    from harnesslab.api.request import check_model_switch, resolve_model_alias
+
+    env = {"CLAUDE_CODE_DISABLE_1M_CONTEXT": "1"}
+    assert resolve_model_alias("opus[1m]", env) == "opus"  # 01 R36 (2.1.307)
+    assert resolve_model_alias("opus[1m]", {}) == "opus[1m]"
+    assert check_model_switch("opus[1m]", {}) is None
+    assert "switch to opus" in check_model_switch("opus[1m]", env).lower()
+    ctx.model_id = "opus[1m]"
+    ctx.env = env
+    req = build_model_request(LoopState(items=[Message.user("hi")]), ctx, QueryParams())
+    assert req.model == "opus"

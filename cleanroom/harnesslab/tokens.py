@@ -9,8 +9,10 @@ Spec coverage
   creation + cache read + output) + a character estimate for every row after
   it. Rows split from the same response collapse to the earliest index. A
   compact boundary resets the anchor to zero.
-* 01 R48 / 05 R2  ~4 chars/token for text, 2 for JSON, a flat 2000 tokens per
-  image or document, tool_use = name + serialized input.
+* 01 R48 / 05 R2  ~4 chars/token for text, 2 for JSON / JSONL / JSONC, a flat 2000
+  tokens per image or document - a document with a text source is estimated from its
+  text, the title's file extension choosing the ratio (2.1.309 correction) -
+  tool_use = name + serialized input.
 * 05 R4  large-turn flag when the last usage exceeds 200 000 tokens.
 """
 
@@ -35,12 +37,18 @@ from harnesslab.types import (
 CHARS_PER_TOKEN = 4
 CHARS_PER_TOKEN_JSON = 2
 MEDIA_TOKENS = 2000
+JSON_EXTENSIONS = (".json", ".jsonl", ".jsonc")
 LARGE_TURN_TOKENS = 200_000
 
 
 def estimate_text_tokens(text: str, *, is_json: bool = False) -> int:
     per = CHARS_PER_TOKEN_JSON if is_json else CHARS_PER_TOKEN
     return round(len(text) / per)
+
+
+def is_json_file(name: str | None) -> bool:
+    """05 R2: JSON-family file names get the 2 bytes/token ratio."""
+    return bool(name) and str(name).lower().endswith(JSON_EXTENSIONS)
 
 
 def _block_tokens(b: object) -> int:
@@ -54,6 +62,8 @@ def _block_tokens(b: object) -> int:
         if isinstance(b.content, str):
             return estimate_text_tokens(b.content)
         return sum(_block_tokens(x) for x in b.content)
+    if isinstance(b, DocumentBlock) and b.text is not None:
+        return estimate_text_tokens(b.text, is_json=is_json_file(b.title))
     if isinstance(b, (ImageBlock, DocumentBlock)):
         return MEDIA_TOKENS
     if isinstance(b, ToolReferenceBlock):

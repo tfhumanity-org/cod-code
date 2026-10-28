@@ -2,6 +2,8 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 
+> Reference version: CLI 2.1.309 (first written against 2.1.295; changed items are marked "(changed in 2.1.3xx)" or "(since 2.1.29x)"). No requirement in this file changed between 2.1.304 and 2.1.309; see the last item of §8.
+
 ## 1. Purpose & scope
 
 This document specifies how the engine assembles the model's instructions. It covers:
@@ -412,3 +414,4 @@ def skill_listing(skills, window=200_000, frac=0.01):
 - *(Corrected in spec revision 2.)* An AGENTS.md loader does exist. See R21a. The first analysis missed it because it is delivered as a built-in plugin rather than in the core instruction loader. *(Corrected again for 2.1.304.)* The mode key is `instructionFiles` and it has four values, including `managed-only`; exactly which managed sources `managed-only` keeps beyond the managed `CLAUDE.md` and memory was not traced.
 - The scoring of the index-based memory search and its relevance floor are unknown.
 - Whether the desktop host actually uses the section and compose override seams is unverified.
+- 2.1.309 check: the instruction-file loader (including the four `instructionFiles` modes), auto-memory limits and the skill-description cap were rechecked in 2.1.308 and 2.1.309 and still hold, and the 2.1.305–2.1.308 changelog has no entry for this area. Without 2.1.304 code, a change in system-prompt wording that carries no changelog entry cannot be ruled out. The 2.1.307 narrowing of global-scope caching to first-party endpoints (spec 01 R41) affects how the static part of the prompt is cached, not what it contains.

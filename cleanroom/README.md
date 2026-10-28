@@ -27,7 +27,7 @@ and takeaways (`01#T4`) so you can read code and spec side by side.
 
 ```bash
 cd cleanroom
-uv run --with pytest pytest -q                 # ~850 tests, offline, a few seconds
+uv run --with pytest pytest -q                 # ~890 tests, offline, a few seconds
 uv run python -m harnesslab.cli                # demo REPL: try `list *.py`, `read README.md`, `run ls`
 uv run python examples/offline_session.py      # a scripted read -> edit -> bash session
 uv run python examples/permission_playground.py

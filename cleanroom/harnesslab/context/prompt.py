@@ -1,8 +1,8 @@
 """System prompt: memoized sections, cache boundary, block split, overrides (WP4).
 
 Implements spec 02 R1-R9, R34-R36 and 02 §4 ``build_system_prompt`` /
-``split_blocks``; 01 R41 (global-scope block before the boundary, org-scope
-after, header blocks uncached); takeaways 02#T1 (static/dynamic split with
+``split_blocks``; 01 R41 (global-scope block before the boundary - only on first-party
+endpoints since 2.1.307, else org scope - org-scope after, header blocks uncached); takeaways 02#T1 (static/dynamic split with
 volatile data in messages), 02#T3 (memoize by variant key), 02#T10 (sections
 return None rather than branching), 02#T11; P05.
 
@@ -46,6 +46,7 @@ from typing import Any, Callable, Literal
 
 from pathlib import Path
 
+from harnesslab.api.caching import global_cache_allowed
 from harnesslab.config import env_truthy
 from harnesslab.model.base import SystemBlock
 from harnesslab.runtime import SessionContext
@@ -362,9 +363,10 @@ class SectionCache:
         self._memo.clear()
 
 
-def split_blocks(strings: list[str], *, header: str | None, identity: str) -> list[SystemBlock]:
+def split_blocks(strings: list[str], *, header: str | None, identity: str, allow_global: bool = True) -> list[SystemBlock]:
     """02 §4 ``split_blocks``: header/identity uncached; before boundary -> global
-    scope; after -> org scope; missing boundary -> all org (logged)."""
+    scope (org scope when ``allow_global`` is false: 01 R41, non-first-party endpoints);
+    after -> org scope; missing boundary -> all org (logged)."""
     blocks: list[SystemBlock] = []
     if header:
         blocks.append(SystemBlock(header, None))
@@ -384,7 +386,7 @@ def split_blocks(strings: list[str], *, header: str | None, identity: str) -> li
             blocks.append(SystemBlock("\n\n".join(before), dict(ORG_CACHE)))
         return blocks
     if before:
-        blocks.append(SystemBlock("\n\n".join(before), dict(GLOBAL_CACHE)))
+        blocks.append(SystemBlock("\n\n".join(before), dict(GLOBAL_CACHE if allow_global else ORG_CACHE)))
     if after:
         blocks.append(SystemBlock("\n\n".join(after), dict(ORG_CACHE)))
     return blocks
@@ -543,4 +545,7 @@ class SystemPromptBuilder:
             identity_kind = "sdk_append" if opts.append_system_prompt else "sdk_plain"
         identity_kind = ctx.extra.setdefault("identity_prefix_kind", identity_kind)  # reused on resume (R1)
         identity = "" if opts.override_system_prompt is not None else identity_prefix(identity_kind)
-        return split_blocks(texts, header=ctx.extra.get("billing_header"), identity=identity)
+        allow_global = global_cache_allowed(
+            ctx.env, provider=ctx.extra.get("provider"), base_url_first_party=bool(ctx.extra.get("base_url_first_party"))
+        )
+        return split_blocks(texts, header=ctx.extra.get("billing_header"), identity=identity, allow_global=allow_global)

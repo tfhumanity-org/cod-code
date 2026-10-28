@@ -26,6 +26,11 @@ Design choices
   gathered from tool-use blocks (client and server tools, i.e. any block with a
   ``name`` and ``type`` ending in ``tool_use``) of the compacted items and merged with
   the element of the previous summary, so the list accumulates across compactions.
+* 05 R18 head truncation: when ``ptl_retry`` dropped the oldest rounds, the
+  continuation message says the opening stretch is missing from the summary and that
+  the model should say so plainly rather than guess; local sessions are also pointed to
+  the full transcript (``CLAUDE_CODE_REMOTE`` marks a cloud session). Every surface,
+  teammates included, gets the note (2.1.305).
 * The cache-sharing fork reads ``ctx.extra["cache_safe_params"]`` (``{"system":
   [SystemBlock], "tools": [schema]}``) recorded by the request builder; without
   it, or when the warm call fails, the cold path is used (05 R17).
@@ -40,6 +45,7 @@ from dataclasses import replace
 from typing import Any, Callable, Literal
 
 from harnesslab.compaction.reinject import build_reinjection
+from harnesslab.config import env_truthy
 from harnesslab.hooks.types import HookEvent
 from harnesslab.interfaces import CompactResult
 from harnesslab.model.base import APIError, ModelRequest, StreamAccumulator, SystemBlock
@@ -215,15 +221,36 @@ def tools_used_before(items: list[ConversationItem]) -> list[str]:
     return sorted(names)
 
 
-def continuation_message(summary: str, transcript_path: str, *, auto: bool, tools_used: list[str] | None = None) -> Message:
+def head_truncation_note(*, local: bool) -> str:
+    """05 R18: what the continuation says when the oldest rounds did not fit."""
+    text = (
+        "Note: the opening part of this session did not fit into the summarizer and is not covered "
+        "by the summary above. If the task depends on it, say so plainly instead of guessing."
+    )
+    if local:
+        text += " The full transcript file still holds that part."
+    return text
+
+
+def continuation_message(
+    summary: str,
+    transcript_path: str,
+    *,
+    auto: bool,
+    tools_used: list[str] | None = None,
+    head_truncated: bool = False,
+    local: bool = True,
+) -> Message:
     """``is_compact_summary`` user row; auto/reactive variants say: resume directly, no
-    questions, no recap (05 R20). Always carries the 05 R19 tools-used element."""
+    questions, no recap (05 R20). Always carries the 05 R19 tools-used element, and the
+    05 R18 note when the summarizer had to drop the oldest rounds."""
     used = ", ".join(sorted(set(tools_used or [])))
     text = (
         "This session continues an earlier conversation that ran out of context. "
         "A summary of that conversation follows.\n\n"
         f"Summary:\n{summary}\n\n"
-        f"The full earlier transcript is stored at {transcript_path} if exact details are needed.\n\n"
+        + (head_truncation_note(local=local) + "\n\n" if head_truncated else "")
+        + f"The full earlier transcript is stored at {transcript_path} if exact details are needed.\n\n"
         f"Tools already called before this summary (no need to search for them again):\n"
         f"<{TOOLS_USED_TAG}>{used}</{TOOLS_USED_TAG}>"
     )
@@ -273,9 +300,15 @@ def _is_ptl(e: Exception) -> bool:
     return isinstance(e, APIError) and e.kind in (ErrorKind.PROMPT_TOO_LONG, ErrorKind.CONTEXT_OVERFLOW)
 
 
-def ptl_retry(rounds: list[list[ConversationItem]], call: Callable[[list[list[ConversationItem]]], str]) -> str:
+def ptl_retry(
+    rounds: list[list[ConversationItem]],
+    call: Callable[[list[list[ConversationItem]]], str],
+    *,
+    on_truncate: Callable[[], None] | None = None,
+) -> str:
     """05 §4.4: on overflow drop the oldest rounds (enough to cover the reported gap,
-    else 20 %) behind a truncation marker and retry, 3 attempts in total."""
+    else 20 %) behind a truncation marker and retry, 3 attempts in total.
+    ``on_truncate`` is told when rounds were dropped (05 R18 head truncation)."""
     for _attempt in range(SUMMARY_RETRY_ATTEMPTS):
         try:
             return call(rounds)
@@ -295,6 +328,8 @@ def ptl_retry(rounds: list[list[ConversationItem]], call: Callable[[list[list[Co
             if drop <= 0:
                 break
             rounds = [_truncation_marker(), *real[drop:]]
+            if on_truncate is not None:
+                on_truncate()
     raise CompactError("conversation too long to summarize, even after dropping the oldest messages")
 
 
@@ -445,6 +480,11 @@ def _read_snapshot(ctx: SessionContext) -> list[tuple[str, Any]]:
     return snap
 
 
+def _is_local(ctx: SessionContext) -> bool:
+    """05 R18: cloud sessions have no local transcript to point to."""
+    return not env_truthy(ctx.env, "CLAUDE_CODE_REMOTE")
+
+
 def _variant(ctx: SessionContext) -> Literal["full", "lean", "short"]:
     v = ctx.settings.get("compactPromptVariant", "full")
     return v if v in ("full", "lean", "short") else "full"  # type: ignore[return-value]
@@ -458,6 +498,9 @@ def _finish(
     trigger: Literal["auto", "manual", "reactive", "precomputed", "micro"],
     started: float,
 ) -> CompactResult:
+    from harnesslab.api.request import clear_tool_search_stickiness  # lazy: api imports loop imports compaction
+
+    clear_tool_search_stickiness(ctx)  # 01 R25
     pre = context_tokens(items)
     post = sum(estimate_item_tokens(x) for x in result_items)
     meta = boundary.extra["compactMetadata"]
@@ -488,7 +531,8 @@ def compact(
     if not convo:
         raise CompactError("nothing to compact")
     rounds = split_into_api_rounds(convo)
-    text = ptl_retry(rounds, lambda rs: fn(_flatten(rs), instructions))
+    truncated: list[bool] = []
+    text = ptl_retry(rounds, lambda rs: fn(_flatten(rs), instructions), on_truncate=lambda: truncated.append(True))
     summary = extract_summary_section(text)
     if not summary:
         raise CompactError("the summarizer returned no summary")
@@ -500,7 +544,10 @@ def compact(
         logical_parent=items[-1].uuid if items else None,
         discovered_tools=sorted(ctx.discovered_tools),
     )
-    cont = continuation_message(summary, str(ctx.transcript_path), auto=trigger == "auto", tools_used=tools_used_before(items))
+    cont = continuation_message(
+        summary, str(ctx.transcript_path), auto=trigger == "auto", tools_used=tools_used_before(items),
+        head_truncated=bool(truncated), local=_is_local(ctx),
+    )
     hooks_out = _hook_attachments(ctx)
     return _finish(ctx, items, [boundary, cont, *attachments, *hooks_out], boundary, trigger, started)
 
@@ -605,7 +652,10 @@ def partial_compact(
     instructions = summary_prompt(_variant(ctx), partial=direction)
     if extra:
         instructions += "\n\nContext from the user for this summary:\n" + extra
-    text = ptl_retry(split_into_api_rounds(to_sum), lambda rs: fn(_flatten(rs), instructions))
+    truncated: list[bool] = []
+    text = ptl_retry(
+        split_into_api_rounds(to_sum), lambda rs: fn(_flatten(rs), instructions), on_truncate=lambda: truncated.append(True)
+    )
     summary = extract_summary_section(text)
     kept = _fresh_copies(kept_src)
     boundary = boundary_row(
@@ -614,7 +664,10 @@ def partial_compact(
         logical_parent=items[-1].uuid if items else None,
         discovered_tools=sorted(ctx.discovered_tools),
     )
-    cont = continuation_message(summary, str(ctx.transcript_path), auto=False, tools_used=tools_used_before(to_sum))
+    cont = continuation_message(
+        summary, str(ctx.transcript_path), auto=False, tools_used=tools_used_before(to_sum),
+        head_truncated=bool(truncated), local=_is_local(ctx),
+    )
     if direction == "up_to":
         result: list[ConversationItem] = [boundary, cont, *kept]
         anchor = cont.uuid

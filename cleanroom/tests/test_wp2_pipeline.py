@@ -22,6 +22,14 @@ def test_unknown_tool(ctx):
     assert text_of(o).startswith("<tool_use_error>") and "Ghost" in text_of(o)
 
 
+def test_invented_get_task_gets_guidance_once(ctx):
+    o = run_tool_use(block("GetTask", "t1"), None, call_ctx_for(ctx))
+    assert o.error_code == ToolErrorCode.UNKNOWN_TOOL and o.result.tool_results()[0].is_error
+    assert "arrives" in text_of(o) or "delivered" in text_of(o)  # 06 R43c
+    again = run_tool_use(block("GetTask", "t2"), None, call_ctx_for(ctx))
+    assert "delivered" not in text_of(again) and "No such tool" in text_of(again)
+
+
 def test_malformed_json_echoes_first_bytes_and_causes(ctx):
     raw = '{"text": "C:\\Users\\me' + "x" * 400
     b = ToolUseBlock("t1", "Echo", {}, raw_input=raw, parse_error="Invalid \\escape")

@@ -1,6 +1,6 @@
 # 03 — Hooks: cheat-sheet and recipes
 
-> Behaviour described here is as of CLI 2.1.304 and may change. Citations point to the functional spec: `[04 R33]` = requirement, `[04 §2.9]` = data-model section, `[04#T9]` = takeaway, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of CLI 2.1.309 (desktop app 4.29.0) and may change. Citations point to the functional spec: `[04 R33]` = requirement, `[04 §2.9]` = data-model section, `[04#T9]` = takeaway, `[Δ n]` = item n of `CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" means the spec marks the point as inferred, or it is my reading of a gap. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 Hooks are the only way to make something *always* happen. Instructions are suggestions the model weighs. A hook is a program the harness runs, whether the model remembers or not. Use them for invariants (never touch X, always format Y, don't stop while tests are red) and for feeding fresh state into context. Keep them fast, narrow and predictable. A slow or flaky hook taxes every single turn.
 
@@ -108,7 +108,7 @@ So return the *complete*, valid input object, use only the tool's real field nam
 Fail-closed per hook is new since 2.1.236 [Δ 37]. In a restricted session mode, broken security config (settings or guard hooks that fail to load) blocks tool calls entirely [Δ 36]. Global switches: `disableAllHooks`, `allowManagedHooksOnly`, `allowedHttpHookUrls` [04 R39].
 
 **Cases that now fail closed without any setting** (since 2.1.299) [04 R33a] [04#T15]:
-- **Windows:** PreToolUse and PermissionRequest command hooks with no `shell` set **block** when Git for Windows is missing, instead of being skipped.
+- **Windows without Git Bash:** shell-form command hooks (no `args`) on a blockable event **block** on any exit other than 0 or 2, instead of being skipped, unless they set `onFailure: "continue"`. Since 2.1.309 this includes hooks that set `shell: "powershell"`, which used to be exempt. The blockable events here are PreToolUse, PermissionRequest, PreModelSwitch, UserPromptSubmit and UserPromptExpansion (earlier revisions of this guide named only the first two) [04 R33a]. The fix offered: end PowerShell hooks with exit 0 or 2, or set `onFailure: "continue"`; for the others, install Git Bash or switch to exec form (`command` plus `args`) with `onFailure: "block"`.
 - **Plugin hooks:** when a plugin hook that can block an action can't receive the event or can't answer, the action is refused. If the tool already ran, its result is withheld from the model.
 - Ordinary CLI command hooks keep the table above.
 

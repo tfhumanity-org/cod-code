@@ -22,9 +22,9 @@ Shipped binaries ──(local extraction, never committed)──► analysis not
 
 | Stage | Participant | Saw | Did not see | Produced |
 |---|---|---|---|---|
-| Extraction & analysis | analysis agents (Oct 2026) | locally extracted CLI 2.1.295 / desktop 2.31226.1 bundles; refreshed against CLI 2.1.299 → 2.1.304 / desktop 3.1623.0 on 21 Oct 2026 | n/a | private analysis notes |
+| Extraction & analysis | analysis agents (Oct 2026) | locally extracted CLI 2.1.295 / desktop 2.31226.1 bundles; refreshed against CLI 2.1.299 → 2.1.304 / desktop 3.1623.0 on 21 Oct 2026, and CLI 2.1.308 → 2.1.309 / desktop 4.29.0 on 28 Oct 2026 | n/a | private analysis notes |
 | Spec | 4 spec-writer agents | private analysis notes | extracted bundles | `spec/` |
-| Clean implementation | 1 architect + 5 parallel implementers + 1 integrator, each a fresh agent restricted to a workspace containing only `spec/` | `spec/`, each other's `cleanroom/` code | analysis notes, extracted bundles, binaries | `cleanroom/` (harnesslab, ~33k lines incl. tests, 787 tests; updated to the 2.1.304 spec revision by a fresh clean-side implementer, 855 tests) |
+| Clean implementation | 1 architect + 5 parallel implementers + 1 integrator, each a fresh agent restricted to a workspace containing only `spec/` | `spec/`, each other's `cleanroom/` code | analysis notes, extracted bundles, binaries | `cleanroom/` (harnesslab, ~33k lines incl. tests, 787 tests; updated to the 2.1.304 spec revision by a fresh clean-side implementer, 855 tests; then to the 2.1.309 revision, 891 tests) |
 | Similarity audit | repo maintainer (dirty side) | everything | n/a | an automated 8-word-sequence comparison of `spec/` and `cleanroom/` against the original bundles; flagged prose (file plus the short matched word sequence, 9 sequences in total) was handed to a clean-side editor, who reworded those sentences |
 | Publication | repo maintainer | everything | n/a | copied `cleanroom/` in unmodified |
 

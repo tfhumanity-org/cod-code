@@ -17,6 +17,11 @@ P05.
 * ``caching_disabled``: ``DISABLE_PROMPT_CACHING`` (+ per-family variants, 01 R45).
 * ``estimate_uncached_tail``: tokens after the last breakpoint with an
   attributed reason (01 R43).
+* ``global_cache_allowed``: 01 R41 (2.1.307) - global scope only for the first-party API
+  or Anthropic-on-AWS (``ctx.extra["provider"]`` unset, ``"firstParty"``, ``"anthropic"``
+  or ``"anthropicAws"``; ``"bedrock"`` / ``"vertex"`` / ``"foundry"`` are not) with a first-party base URL (``ANTHROPIC_BASE_URL`` unset or on
+  ``api.anthropic.com``, or ``ctx.extra["base_url_first_party"]``); elsewhere the
+  pre-boundary block is org-scoped (``context.prompt``).
 
 The *system prompt* split at the boundary lives in ``context.prompt``
 (WP4); this module only stamps message-level markers.
@@ -33,6 +38,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
+from urllib.parse import urlparse
 
 from harnesslab.config import Settings, env_truthy
 from harnesslab.tokens import estimate_text_tokens
@@ -52,6 +58,22 @@ def cache_control(ttl: TTL | None = None, scope: Literal["global", "org"] | None
     if scope:
         cc["scope"] = scope
     return cc
+
+
+FIRST_PARTY_PROVIDERS = frozenset({"firstParty", "anthropic", "anthropicAws"})
+FIRST_PARTY_API_HOST = "api.anthropic.com"
+
+
+def global_cache_allowed(
+    env: Mapping[str, str], *, provider: str | None = None, base_url_first_party: bool = False
+) -> bool:
+    """01 R41: may the static system-prompt block be cached at global scope?"""
+    if provider is not None and provider not in FIRST_PARTY_PROVIDERS:
+        return False
+    base = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if not base or base_url_first_party:
+        return True
+    return (urlparse(base).hostname or "").lower() == FIRST_PARTY_API_HOST
 
 
 def _blocks(api_message: dict[str, Any]) -> list[dict[str, Any]]:

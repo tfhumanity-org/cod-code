@@ -56,12 +56,12 @@ def test_tool_round_results_in_order_then_second_round(ctx, scripted):
 def test_transitions_recorded_and_guards_reset_on_next_turn():
     s = LoopState(items=[])
     s.guards.output_limit_recoveries = 2
-    s.guards.malformed_tool_retried = True
+    s.guards.malformed_tool_retries = 2
     kept = s.next(TransitionReason.MAX_OUTPUT_TOKENS_RECOVERY)
     assert kept.transition == TransitionReason.MAX_OUTPUT_TOKENS_RECOVERY
     assert kept.guards.output_limit_recoveries == 2 and kept.turn_count == 0
     fresh = kept.next(TransitionReason.NEXT_TURN)
-    assert fresh.guards.output_limit_recoveries == 0 and not fresh.guards.malformed_tool_retried  # 01 R3
+    assert fresh.guards.output_limit_recoveries == 0 and fresh.guards.malformed_tool_retries == 0  # 01 R3
     assert fresh.turn_count == 1 and fresh.trace.depth == 2
 
 

@@ -1,7 +1,7 @@
 # 07 — Agent-friendly repositories
 
-> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
-> Citations point into `spec/`: `[02 R19]` = requirement R19 of `spec/02-*.md`; `[03#T11]` = takeaway T11; `[08 §4.5]` = section 4.5; `[Δ35]` = item 35 of `spec/CHANGES-2.1.236-to-2.1.295.md`; `P16` = top pattern 16 in `spec/INDEX.md`. "(inferred)" marks advice derived from harness behaviour rather than stated in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of Claude Code CLI **2.1.309** (desktop app 4.29.0) and may change in later builds.
+> Citations point into `spec/`: `[02 R19]` = requirement R19 of `spec/02-*.md`; `[03#T11]` = takeaway T11; `[08 §4.5]` = section 4.5; `[Δ35]` = item 35 of `spec/CHANGES-2.1.236-to-2.1.295.md`; `P16` = top pattern 16 in `spec/INDEX.md`. "(inferred)" marks advice derived from harness behaviour rather than stated in the spec. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 This chapter is about the repository rather than the prompt. The harness has hard limits: a 2-minute default shell timeout, 25k-token reads, a fresh shell per command, spill files, and a CI poller that dedupes by check name. A repo built with those limits in mind gets better results from every session, with no prompt engineering.
 
@@ -88,6 +88,7 @@ Every Bash call is a **fresh shell**. The cwd carries over; exported variables a
 - **Fewer permission prompts.** A prefix rule (`cmd:*`) allows a whole script with one rule [04 R7]. `./scripts/check:*` is easy to approve once. A dozen ad-hoc pipelines are not.
 - **Avoid patterns that force prompts.** These include compound `cd … && git …`, more than one `cd` in a command, and `rm` of a path held in a variable or taken from command output [04 R14, R16] [Δ28]. Write scripts with literal paths and run git from the repo root.
 - **Don't rely on interactive tools.** Pagers, prompts and TUIs hang or time out (inferred). Provide `--yes` / `--no-pager` / `CI=1` paths and document them.
+- **If you ship an MCP server for your project, mark the idempotent tools.** After a dropped HTTP session the client retries a call that may already have run only if the tool is read-only or declares `annotations.idempotentHint: true`; anything else fails as "may have run" [07 R22a] [07#T18]. Set the hint on lookups and safe-to-repeat operations so a flaky connection doesn't cost the agent a turn, and leave it off anything with side effects (inferred). Don't name the server `claude_ai_…`: look-alikes of claude.ai connectors prompt on every call [04 R10a].
 - **Prefer CLIs and APIs over GUIs.** The harness steers toward dedicated tools and CLIs over browser automation, and toward browser automation over screenshot clicking [09#T13]. A `make seed-db` beats "click through the admin panel".
 
 ## 7. `.claude/launch.json` for apps (desktop)
@@ -97,7 +98,8 @@ Every Bash call is a **fresh shell**. The cwd carries over; exported variables a
 - When the `$BROWSER` bridge is active, the shim sends **loopback** URLs on ports the session owns to the pane, and everything else to your normal browser [00 R7]. The bridge is conditional and may be off [00 R4], but the agent can also open URLs in the pane directly, external sites included unless your organisation blocks browser tools [00 R8a]. Serve the app on localhost and print the URL.
 - Per-origin approval applies to navigation, and private-network hosts need separate *read* and *trust* approvals [00 R8, R8c]. Keep the dev app on one origin where you can: no cross-domain auth redirects in development.
 - Pane storage is ephemeral by default, so a dev login is lost when the session ends unless you switch the pane to shared storage [00 R8b]. A seeded dev user or an auth bypass for localhost saves a lot of re-typing (inferred).
-- Add local config the app needs (e.g. `.env.local`) to **`.worktreeinclude`**, so app-made worktrees get it [08 R8.3]. Untracked `.claude/` contents and `CLAUDE.local.md` are copied too. The file is capped at 256 patterns, so prefer a few broad patterns over many narrow ones [08 R8.3].
+- Add local config the app needs (e.g. `.env.local`) to **`.worktreeinclude`**, so app-made worktrees get it [08 R8.3]. Untracked `.claude/` contents and `CLAUDE.local.md` are copied too. The file is capped at 256 patterns, so prefer a few broad patterns over many narrow ones [08 R8.3]. Heavy caches (`.next`, `.turbo`, `.venv`, `.gradle` and similar) are never copied, and there are rough size caps (about 1 MB per file, 4 MB total) [08 R8.3].
+- **Commit your lockfile and gitignore `node_modules`.** The desktop app clones `node_modules` into a new worktree copy-on-write only when every lockfile present is byte-identical between your checkout and the worktree's HEAD and `node_modules` is gitignored [08 R8.1b] [08#T17]. With no lockfile, or `node_modules` committed, each new worktree starts without dependencies and the agent's first step is a full install (inferred). Git LFS objects are restored from your local store the same way [08 R8.1c].
 
 ## 8. Keep secrets out of reach
 
@@ -147,3 +149,4 @@ The desktop poller reads checks, reviews and comments for your PR, then wakes th
 - **Formatting hooks cause stale-edit warnings** [03 R19]. They are harmless but noisy.
 - **Duplicate CI check names** collide in the dedup key [08 §4.5].
 - **Shell-generated changes aren't rewindable** [05 R47]. Commit before codegen.
+- **A missing or drifting lockfile means no `node_modules` in new desktop worktrees** [08 R8.1b].

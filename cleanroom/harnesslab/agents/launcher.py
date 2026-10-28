@@ -16,7 +16,8 @@ default, anti-fabrication result text), 06#T2 (continuation handle), 06#T3
   allow/deny, zero tools after non-empty declaration -> refuse).
 * ``build_fork``: parent's rendered system prompt + byte-identical tools +
   messages; placeholder results for every pending tool_use of the last
-  assistant message; directive text (06 R27); 200 max turns, ``bubble`` mode;
+  assistant message, telling the fork which call is its own (06 R26a, 2.1.307);
+  directive text (06 R27); 200 max turns, ``bubble`` mode;
   recursive / remote forks refused.
 * Child runs ``loop.query.run_query`` (WP1) with a ``ctx.child(...)`` context,
   ``is_sidechain`` rows written to the subagent transcript path (05 §2.6).
@@ -123,6 +124,27 @@ RETRYABLE_KINDS = frozenset({ErrorKind.RATE_LIMIT, ErrorKind.OVERLOADED, ErrorKi
 ESCALATING_MODES = frozenset({PermissionMode.BYPASS, PermissionMode.ACCEPT_EDITS, PermissionMode.AUTO})
 
 FORK_PLACEHOLDER = "Fork started; it is running in the background."
+#: 06 R26a (2.1.307): per-call placeholders so sibling forks know which call is theirs.
+FORK_SELF_PLACEHOLDER = "Fork started. You are this fork: the directive below is your task."
+FORK_FROM_CALL_PLACEHOLDER = (
+    "Your fork was started from this {tool} call. You are the fork; the rest of this call's work "
+    "belongs to the parent, not to you."
+)
+FORK_SIBLING_PLACEHOLDER = (
+    "This call belongs to the parent, not to you. It may not have run yet; its result goes to the parent."
+)
+
+
+def fork_placeholder(call: ToolUseBlock, launcher_call_id: str | None) -> str:
+    """06 R26a: the placeholder result for one pending call of the parent's last turn.
+    Without a known launching call every placeholder keeps the generic text."""
+    if launcher_call_id is None:
+        return FORK_PLACEHOLDER
+    if call.id != launcher_call_id:
+        return FORK_SIBLING_PLACEHOLDER
+    if call.name in ("Agent", "Skill"):
+        return FORK_SELF_PLACEHOLDER
+    return FORK_FROM_CALL_PLACEHOLDER.format(tool=call.name)
 FORK_DEFINITION = AgentDefinition(
     name="fork",
     description="Cache-sharing fork of the current agent.",
@@ -277,13 +299,21 @@ def fork_directive(directive: str, *, worktree: str | None = None) -> str:
     return text
 
 
-def build_fork(parent_ctx: SessionContext, parent_items: list[ConversationItem], directive: str, *, worktree: str | None = None) -> tuple[SessionContext, list[ConversationItem]]:
+def build_fork(
+    parent_ctx: SessionContext,
+    parent_items: list[ConversationItem],
+    directive: str,
+    *,
+    worktree: str | None = None,
+    launcher_call_id: str | None = None,
+) -> tuple[SessionContext, list[ConversationItem]]:
     """Cache-identical fork (06 R26-R27, §4.3, 06#T3).
 
     The prefix (system prompt, tools, every message up to and including the last
     assistant message) is reused unchanged so the child's first request hits the
     parent's prompt cache. Each pending tool_use of that last assistant message gets
-    a placeholder result, then the directive follows in the same user message.
+    a placeholder result naming whose call it is (06 R26a, ``launcher_call_id`` = the
+    call that launched this fork), then the directive follows in the same user message.
     """
     if parent_ctx.is_fork:
         raise LaunchRefused(
@@ -302,7 +332,7 @@ def build_fork(parent_ctx: SessionContext, parent_items: list[ConversationItem],
         last = copy.deepcopy(parent_items[last_idx])
         tail = [last]
         pending = last.tool_uses()
-    placeholders = [ToolResultBlock(u.id, FORK_PLACEHOLDER) for u in pending]
+    placeholders = [ToolResultBlock(u.id, fork_placeholder(u, launcher_call_id)) for u in pending]
     user = Message("user", [*placeholders, TextBlock(fork_directive(directive, worktree=worktree))])
     items = prefix + tail + [user]
 
@@ -513,7 +543,14 @@ class SubagentLauncher:
             raise LaunchRefused(str(e)) from e
 
     # ---- §4.1
-    def launch(self, ctx: SessionContext, inp: AgentInput, *, parent_items: list[ConversationItem] | None = None) -> AgentCompleted | AgentAsyncLaunched:
+    def launch(
+        self,
+        ctx: SessionContext,
+        inp: AgentInput,
+        *,
+        parent_items: list[ConversationItem] | None = None,
+        tool_use_id: str | None = None,
+    ) -> AgentCompleted | AgentAsyncLaunched:
         env = ctx.env
         max_depth = env_int(env, "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", DEFAULT_MAX_DEPTH, lo=1)
         if ctx.agent_depth >= max_depth:
@@ -576,7 +613,12 @@ class SubagentLauncher:
                 agent = self._resolve(ctx, inp.subagent_type or "general-purpose")
 
         if is_fork:
-            child, items = build_fork(ctx, list(parent_items or ctx.extra.get("current_items") or ctx.extra.get("conversation_items") or []), inp.prompt)
+            child, items = build_fork(
+                ctx,
+                list(parent_items or ctx.extra.get("current_items") or ctx.extra.get("conversation_items") or []),
+                inp.prompt,
+                launcher_call_id=tool_use_id,
+            )
             record = _AgentRecord(child.agent_id or "", agent, child, ctx, items, inp.description)
             return self._start(ctx, record, run_async=True, name=inp.name)
 

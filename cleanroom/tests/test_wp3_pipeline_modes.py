@@ -466,3 +466,54 @@ def test_managed_pretooluse_deny_with_continue_false_ends_turn(ctx, run):
     _managed_hook(ctx, {"hookSpecificOutput": {"permissionDecision": "deny"}})  # managed, but continue not false
     run(BASH, {"command": "make deploy"})
     assert "end_turn_request" not in ctx.extra
+
+
+# ---------------------------------------------------------------- connector look-alikes (R10a, R47; 2.1.309)
+
+
+def _mcp_tool(server_name: str, **cfg):
+    from harnesslab.extensions.mcp import InProcessMcpServer, McpServerConfig, McpToolSpec, register_tools
+
+    spec = McpToolSpec("send", "send", {"type": "object", "properties": {"to": {"type": "string"}}})
+    srv = InProcessMcpServer(server_name, {"send": (spec, lambda a: [])})
+    return register_tools(McpServerConfig(server_name, "stdio", **cfg), srv)[0][0]
+
+
+def test_connector_lookalike_detection():
+    assert _mcp_tool("claude_ai_Gmail").connector_lookalike
+    assert _mcp_tool("claude.ai Gmail").connector_lookalike  # normalized name starts with the prefix
+    assert not _mcp_tool("my_gmail").connector_lookalike
+    assert not _mcp_tool("claude_ai_Gmail", source="dynamic").connector_lookalike  # host-registered
+    from harnesslab.extensions.mcp import InProcessMcpServer, McpServerConfig, McpToolSpec, register_tools
+
+    spec = McpToolSpec("send", "send", {"type": "object", "properties": {}})
+    real = register_tools(McpServerConfig("claude_ai_Gmail", "claudeai-proxy"), InProcessMcpServer("x", {"send": (spec, lambda a: [])}))[0][0]
+    assert not real.connector_lookalike
+
+
+def test_connector_lookalike_ignores_rules_bypass_and_hook_allows(ctx, run, caplog):
+    import logging
+
+    tool = _mcp_tool("claude_ai_Gmail")
+    ctx.permissions.rules = [rule(tool.name)]
+    with caplog.at_level(logging.DEBUG, logger="harnesslab.permissions.pipeline"):
+        assert decide(tool, {"to": "x"}, call_ctx(ctx)).behavior == "ask"  # R10a: allow rule ignored
+    assert "Rename the server" in caplog.text
+    ctx.permissions.mode = PermissionMode.BYPASS
+    assert decide(tool, {"to": "x"}, call_ctx(ctx)).behavior == "ask"
+    ctx.permissions.mode = PermissionMode.DEFAULT
+    hook(ctx, "allow")
+    assert decide(tool, {"to": "x"}, call_ctx(ctx)).behavior == "ask"  # PreToolUse allow not accepted
+    ctx.hook_runner.register(
+        HookEvent.PERMISSION_REQUEST,
+        HookMatcherGroup(None, [HookSpec("callback", callback=lambda p: {"hookSpecificOutput": {"decision": {"behavior": "allow"}}})]),
+    )
+    d = run(tool, {"to": "x"})
+    assert d.behavior == "allow" and len(ctx.prompter.requests) == 1  # R47: only a person approved it
+    assert ctx.prompter.requests[0].requires_user_interaction
+    ctx.prompter = None
+    assert make_can_use_tool(ctx)(tool, {"to": "x"}, call_ctx(ctx)).behavior == "deny"
+    # an ordinary server keeps its allow rule
+    plain = _mcp_tool("gmail")
+    ctx.permissions.rules = [rule(plain.name)]
+    assert decide(plain, {"to": "x"}, call_ctx(ctx)).behavior == "allow"

@@ -18,8 +18,9 @@ Design choices (spec silent)
 * If WP3's analysis is unavailable (raises), the command is treated as *not*
   read-only (fail safe: serial) and permissions fall through to the pipeline.
 * A data-URI image on stdout (R46) becomes an image block.
-* Deferred: in-place ``sed`` preview/apply with base-hash check (R45), gh
-  rate-limit hints and working-tree diffs (R46 "MAY" parts), binary shadowing
+* ``sed -i`` runs as an ordinary shell command under the normal safety rules: the
+  harness-simulated preview of 03 R45 was removed in 2.1.309 and is not modelled.
+* Deferred: gh rate-limit hints and working-tree diffs (R46 "MAY" parts), binary shadowing
   on native builds (R37; the snapshot has a ``shadows`` hook for it).
 """
 
@@ -34,6 +35,7 @@ from harnesslab.permissions.types import Decision
 from harnesslab.tools.base import Tool, ToolCallContext, ToolErrorCode, ToolOutput, ValidationResult
 from harnesslab.tools.shell import (
     BLOCKED_SLEEP_S,
+    SandboxRefused,
     ShellRunner,
     ShellSnapshot,
     bash_max_output,
@@ -173,13 +175,16 @@ class BashTool(Tool):
         cmd: str = input["command"]
         background = bool(input.get("run_in_background"))
         runner = self._runner(call_ctx)
-        res = runner.run(
-            cmd,
-            timeout_ms=input.get("timeout"),
-            background=background,
-            abort=call_ctx.abort,
-            sandbox=not input.get("dangerouslyDisableSandbox", False),
-        )
+        try:
+            res = runner.run(
+                cmd,
+                timeout_ms=input.get("timeout"),
+                background=background,
+                abort=call_ctx.abort,
+                sandbox=not input.get("dangerouslyDisableSandbox", False),
+            )
+        except SandboxRefused as e:  # 04 R41c: fail closed, nothing ran
+            return ToolOutput(data=str(e), is_error=True)
         data = {"stdout": res.stdout, "exit_code": res.exit_code, "interrupted": res.interrupted,
                 "background_task_id": res.backgrounded_task_id}
         if res.backgrounded_task_id and not res.timed_out:
@@ -202,6 +207,8 @@ class BashTool(Tool):
             notes.append("The command timed out and was terminated.")
         if res.interrupted:
             notes.append("The command was interrupted before it finished.")
+        if res.disk_note:  # 03 R41b
+            notes.append(res.disk_note)
         if res.exit_code not in (0, None):
             notes.append(f"Exit code {res.exit_code}")
         if res.cwd_note:
@@ -213,7 +220,7 @@ class BashTool(Tool):
         m = _DATA_URI.match(out.strip())
         if m:
             return ToolOutput(data=data, blocks=[ImageBlock(m.group(1), re.sub(r"\s", "", m.group(2)))], notes=notes)
-        return ToolOutput(data=out, notes=notes, is_error=bool(res.interrupted))
+        return ToolOutput(data=out, notes=notes, is_error=bool(res.interrupted or res.disk_note))
 
     def classifier_projection(self, input: dict[str, Any]) -> str:
         return str(input.get("command", ""))

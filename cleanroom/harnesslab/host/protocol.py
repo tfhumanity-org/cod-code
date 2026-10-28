@@ -457,6 +457,10 @@ class HostServer:
         return {"mode": mode.value}
 
     def _h_set_model(self, req: dict[str, Any]) -> dict[str, Any]:
+        from harnesslab.api.request import check_model_switch  # lazy: keeps the host import light
+
+        if req.get("model") and (refusal := check_model_switch(str(req["model"]), self.engine.ctx.env)):
+            raise ControlError(refusal)  # 01 R36: a [1m] alias while the long window is off
         self.engine.ctx.model_id = req.get("model") or self.engine.ctx.model_id
         return {"model": self.engine.ctx.model_id}
 

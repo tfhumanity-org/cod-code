@@ -2,7 +2,7 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 >
-> Reference version: desktop app 3.1623.0, bundling CLI 2.1.304 (first written against desktop 2.31226.1 / CLI 2.1.295). Changed items are marked "(changed in desktop 3.x)"; new items carry suffix IDs or are appended at the end of their section.
+> Reference version: desktop app 4.29.0, bundling CLI 2.1.309 (first written against desktop 2.31226.1 / CLI 2.1.295; previously refreshed against desktop 3.1623.0 / CLI 2.1.304). Changed items are marked "(changed in desktop 3.x)" or "(changed by desktop 4.29.0)"; new items carry suffix IDs or are appended at the end of their section. No native changes were found in 4.29.0: the raw-event helper still exposes the same six JSON-RPC methods, its raw-dispatch parameter record still has 21 fields, the refusal vocabulary matches 3.x, and the click-through export is still present.
 
 ---
 

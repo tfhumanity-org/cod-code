@@ -128,7 +128,12 @@ class AgentTool(Tool):
             cwd=input.get("cwd"),
         )
         try:
-            res = launcher.launch(ctx, inp, parent_items=ctx.extra.get("current_items") or ctx.extra.get("conversation_items"))
+            res = launcher.launch(
+                ctx,
+                inp,
+                parent_items=ctx.extra.get("current_items") or ctx.extra.get("conversation_items"),
+                tool_use_id=call_ctx.tool_use_id,
+            )
         except (LaunchRefused, AgentRunError) as e:
             return _text_output(str(e), is_error=True)
         if isinstance(res, AgentAsyncLaunched):

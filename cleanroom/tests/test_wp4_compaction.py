@@ -184,6 +184,25 @@ def test_full_compaction_ordering(ctx):
     assert getattr(ctx, "_cleared", False)
 
 
+def test_head_truncated_summary_says_so(ctx):
+    calls = []
+
+    def fn(items, instructions):
+        calls.append(len(items))
+        if len(calls) == 1:
+            raise APIError(ErrorKind.PROMPT_TOO_LONG)
+        return "<summary>the summary</summary>"
+
+    text = S.compact(rounds(6), ctx, trigger="auto", summarize_fn=fn).items[1].text()
+    assert "did not fit" in text and "say so plainly" in text  # 05 R18
+    assert "full transcript file still holds" in text  # local session
+    ctx.env = {"CLAUDE_CODE_REMOTE": "1"}
+    calls.clear()
+    text = S.compact(rounds(6), ctx, trigger="auto", summarize_fn=fn).items[1].text()
+    assert "did not fit" in text and "still holds" not in text  # cloud sessions get the note too
+    assert "did not fit" not in S.compact(rounds(2), ctx, trigger="auto", summarize_fn=summarizer_fn()).items[1].text()
+
+
 def test_precompact_block(ctx):
     ctx.hook_runner = FakeHooks({HookEvent.PRE_COMPACT: AggregatedHookResult(blocking_errors=["no"])})
     with pytest.raises(S.CompactBlocked):
@@ -431,6 +450,10 @@ def test_per_model_setting_then_top_level_then_auto():
     assert T.resolve_window({}, s, model_id="other", model_window=200_000).window == 150_000
     auto = Settings.from_dict({"modelSettings": {"claude-x-9": {"autoCompactWindow": "auto"}}, "autoCompactWindow": "auto"})
     assert T.resolve_window({}, auto, model_id="claude-x-9", model_window=200_000).source == "auto"
+    # 05 R5: per-model keys match ignoring case and a [1m] tag (2.1.305); top level takes no "auto"
+    mixed = Settings.from_dict({"modelSettings": {"Claude-X-9[1M]": {"autoCompactWindow": 400_000}}, "autoCompactWindow": "auto"})
+    assert T.resolve_window({}, mixed, model_id="claude-x-9", model_window=1_000_000).window == 400_000
+    assert T.resolve_window({}, mixed, model_id="other", model_window=200_000).source == "auto"
     clamp = Settings.from_dict({"autoCompactWindow": 5_000})
     assert T.resolve_window({}, clamp, model_id="m", model_window=200_000).window == 100_000  # [100k, 1M]
 

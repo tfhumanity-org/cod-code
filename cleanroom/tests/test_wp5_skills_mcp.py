@@ -264,12 +264,12 @@ def test_register_tools_drops_only_bad_schema_and_caps_descriptions():
     good = McpToolSpec("search", "<function_calls>x</function_calls>Find things " + "d" * 5000, {"type": "object", "properties": {"q": {"type": "string"}}})
     bad = McpToolSpec("broken", "bad", {"type": "string"})
     srv = InProcessMcpServer("docs", {"search": (good, lambda a: []), "broken": (bad, lambda a: [])})
-    tools, degraded = register_tools(McpServerConfig("docs", "sdk"), srv)
+    tools, degraded = register_tools(McpServerConfig("docs", "sdk", always_load=True), srv)
     assert [t.name for t in tools] == ["mcp__docs__search"] and degraded == ["broken"]
     desc = tools[0].description()
-    assert len(desc) == 4096 and "<function_calls>" not in desc  # 07 R18: default 4096 since 2.1.296
+    assert len(desc) == 4096 and "<function_calls>" not in desc  # 07 R18: up-front default 4096 since 2.1.296
     assert tools[0].should_defer and tools[0].is_mcp
-    tools2, _ = register_tools(McpServerConfig("docs", "sdk"), srv, env={"CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "1", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "10"})
+    tools2, _ = register_tools(McpServerConfig("docs", "sdk"), srv, tool_search=False, env={"CLAUDE_AGENT_SDK_MCP_NO_PREFIX": "1", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "10"})
     assert tools2[0].name == "search" and len(tools2[0].description()) == 10
     assert strip_invoke_markup("a<invoke name='x'>b</invoke>c") == "abc"
 
@@ -420,11 +420,15 @@ def test_skill_hook_notice_reaches_the_model_via_listing_producer(ctx):
 # ------------------------------------------------------------------ 2.1.296+ MCP caps and end-turn _meta (07 R18, R18a)
 
 
-def test_description_cap_first_party_path_and_first_party_server():
+def test_description_cap_deferred_tools_and_first_party_server():
     spec = McpToolSpec("s", "d" * 20_000, {"type": "object", "properties": {}})
     srv = InProcessMcpServer("docs", {"s": (spec, lambda a: [])})
-    tools, _ = register_tools(McpServerConfig("docs", "sdk"), srv, first_party_api=True)
-    assert len(tools[0].description()) == 16_384
+    tools, _ = register_tools(McpServerConfig("docs", "sdk"), srv)
+    assert len(tools[0].description()) == 16_384  # 07 R18 (correction): loaded through tool search
+    env = {"CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "100"}
+    assert len(register_tools(McpServerConfig("docs", "sdk"), srv, env=env)[0][0].description()) == 16_384
+    assert len(register_tools(McpServerConfig("docs", "sdk", always_load=True), srv, env=env)[0][0].description()) == 100
+    assert len(register_tools(McpServerConfig("docs", "sdk"), srv, tool_search=False)[0][0].description()) == 4096
     tools, _ = register_tools(McpServerConfig("docs", "http", first_party=True), srv)
     assert len(tools[0].description()) == 20_000  # Anthropic first-party servers are not cut
 
@@ -475,3 +479,49 @@ def test_mcp_end_turn_via_stop_hooks_through_real_pipeline(ctx, scripted):
     except StopIteration as e:
         reason = e.value
     assert reason == TerminalReason.COMPLETED and len(scripted.requests) == 2 and len(vetoes) == 2
+
+
+# ------------------------------------------------------------------ 2.1.307 MCP session loss (07 R22a)
+
+
+class _FlakyTransport:
+    def __init__(self, possibly_executed):
+        self.calls = 0
+        self.recovered = 0
+        self.possibly_executed = possibly_executed
+
+    def list_tools(self):
+        return []
+
+    def recover_session(self):
+        self.recovered += 1
+
+    def call_tool(self, name, arguments):
+        from harnesslab.extensions.mcp import McpSessionLost
+
+        self.calls += 1
+        if self.calls == 1:
+            raise McpSessionLost("session expired", possibly_executed=self.possibly_executed)
+        return [{"type": "text", "text": "done"}]
+
+
+@pytest.mark.parametrize(
+    "annotations,possibly_executed,retried",
+    [
+        ({}, True, False),
+        ({"readOnlyHint": True}, True, True),
+        ({"idempotentHint": True}, True, True),
+        ({}, False, True),  # never reached the server: always safe to resend
+    ],
+)
+def test_mcp_session_loss_retries_only_safe_calls(ctx, annotations, possibly_executed, retried):
+    from harnesslab.extensions.mcp import McpTool
+
+    tr = _FlakyTransport(possibly_executed)
+    tool = McpTool(McpServerConfig("h", "http"), McpToolSpec("t", "d", {"type": "object"}, annotations), tr)
+    out = tool.call({}, tcx(ctx))
+    assert tr.recovered == 1 and tr.calls == (2 if retried else 1)
+    if retried:
+        assert not out.is_error and "done" in str(out.data)
+    else:
+        assert out.is_error and "not repeated" in out.data and ctx.extra["mcp_possibly_run"] == [tool.name]

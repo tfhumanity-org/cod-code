@@ -39,15 +39,25 @@ Design choices (spec silent)
 * ``CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS`` replaces the default wait when the
   model gave no explicit timeout.
 
+* 03 R41b disk-full diagnosis (2.1.305): when a command fails (non-zero exit, or the
+  output file cannot be created), a small test write next to the output file tells
+  out of space, quota exceeded and exhausted inodes apart (``diagnose_disk_full``);
+  the result then says so plainly (``disk_full_note``). The harness temp directory
+  is ``CLAUDE_CODE_TMPDIR`` when set (``harness_tmpdir``).
+* 04 R41c sandbox fail-closed (2.1.309): a backend whose ``wrap`` hands the script
+  back unchanged produced no confinement; ``SandboxRefused`` is raised and nothing runs.
+
+Not modelled: 03 R45 harness-applied ``sed -i`` previews (removed in 2.1.309).
+
 Deferred
 --------
 * 03 R37 bundled bfs/ugrep/rg shadowing on native builds (``capture`` takes a
-  ``shadows`` map as the hook), R45 harness-applied ``sed -i`` previews, the
-  user keystroke that backgrounds a running command (R41, UI concern).
+  ``shadows`` map as the hook), the user keystroke that backgrounds a running command (R41, UI concern).
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import shlex
@@ -91,6 +101,11 @@ class ShellResult:
     output_file: Path | None = None
     cwd_note: str | None = None
     timed_out: bool = False
+    disk_note: str | None = None  # 03 R41b
+
+
+class SandboxRefused(RuntimeError):
+    """04 R41c: sandboxing applies but the wrapper produced no confinement."""
 
 
 # ------------------------------------------------------------ pure helpers
@@ -133,6 +148,72 @@ def resolve_timeout_ms(requested: int | None, env) -> int:
         default = env_int(env, "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS", default, lo=1)
         return min(default, hi)
     return max(1, min(int(requested), hi))
+
+
+def harness_tmpdir(env) -> Path:
+    """The harness's own scratch space: ``CLAUDE_CODE_TMPDIR`` or the system temp dir."""
+    return Path(env.get("CLAUDE_CODE_TMPDIR") or tempfile.gettempdir())
+
+
+_DISK_ERRNOS = {errno.ENOSPC: "no_space", getattr(errno, "EDQUOT", -1): "quota"}
+_DISK_TEXT = {
+    "no_space": "the disk is full",
+    "quota": "the disk quota is exceeded",
+    "no_inodes": "the disk has run out of inodes (too many files), although bytes are free",
+}
+
+
+def _probe_write(directory: Path) -> None:
+    """Write and remove a small test file in ``directory`` (raises ``OSError``)."""
+    probe = directory / f".harnesslab-space-probe-{uuid.uuid4().hex[:8]}"
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"\0" * 4096)
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        _unlink(probe)
+
+
+def classify_disk_error(e: OSError, directory: Path) -> str | None:
+    """``"no_space"`` / ``"quota"`` / ``"no_inodes"`` for a disk-full error, else ``None``."""
+    kind = _DISK_ERRNOS.get(e.errno or 0)
+    if kind == "no_space":
+        try:
+            st = os.statvfs(directory)
+            if st.f_bavail > 0 and st.f_files > 0 and st.f_favail == 0:
+                return "no_inodes"
+        except (OSError, AttributeError):
+            pass
+    return kind
+
+
+def diagnose_disk_full(directory: Path) -> str | None:
+    """03 R41b: probe ``directory`` with a small write; the disk-full kind or ``None``."""
+    try:
+        _probe_write(directory)
+    except OSError as e:
+        return classify_disk_error(e, directory)
+    return None
+
+
+def disk_full_note(kind: str, directory: Path) -> str:
+    """03 R41b: the plain explanation shown instead of a generic failure."""
+    return (
+        f"The command failed because {_DISK_TEXT.get(kind, 'the disk is full')} on the volume holding the "
+        f"harness temp directory ({directory}). The command may not have run, or its output was lost. "
+        "Pointing CLAUDE_CODE_TMPDIR at a folder elsewhere, where space is free, avoids this. Ask the user before "
+        "deleting anything on their machine to free space."
+    )
+
+
+def wrapper_confines(argv: list[str], script: str) -> bool:
+    """04 R41c: ``False`` when the sandbox wrapper handed the script back unchanged
+    (bare script, or a plain ``<shell> [-l] -c <script>``)."""
+    if not argv:
+        return False
+    plain = ([script], [argv[0], "-c", script], [argv[0], "-l", "-c", script])
+    return argv not in plain
 
 
 def find_shell(env) -> str:
@@ -304,6 +385,8 @@ class ShellRunner:
         if sb is not None:
             backend, cfg = sb
             argv, extra_env = backend.wrap(script, cfg)
+            if not wrapper_confines(list(argv), script):  # 04 R41c: fail closed
+                raise SandboxRefused("Not run: sandboxing is on, but wrapping this command left it unconfined.")
             return argv, extra_env
         if prefix:
             inner = [shell, "-c", script]
@@ -330,7 +413,7 @@ class ShellRunner:
         if not background and secs is not None and secs >= BLOCKED_SLEEP_S:
             raise ValueError(f"leading sleep of {secs:g}s is blocked in the foreground")
 
-        tmpdir = Path(tempfile.gettempdir())
+        tmpdir = harness_tmpdir(ctx.env)
         token = uuid.uuid4().hex[:12]
         cwd_file = tmpdir / f"harnesslab-{token}-cwd"
         if background:
@@ -340,7 +423,13 @@ class ShellRunner:
             out_path = tmpdir / f"harnesslab-{token}.out"
         argv, extra_env = self.compose(command, cwd_file, sandbox=sandbox)
         env = {**os.environ, **dict(ctx.env), **extra_env}
-        out_f = open(out_path, "wb")
+        try:
+            out_f = open(out_path, "wb")
+        except OSError as e:  # 03 R41b: nothing ran
+            kind = classify_disk_error(e, out_path.parent)
+            if kind is None:
+                raise
+            return ShellResult("", "", None, disk_note=disk_full_note(kind, out_path.parent))
         try:
             proc = subprocess.Popen(
                 argv,
@@ -390,6 +479,10 @@ class ShellRunner:
         except subprocess.TimeoutExpired:
             _kill_group(proc)
         output = _read_capped(out_path)
+        disk_note = None
+        if proc.returncode not in (0, None) and not (timed_out or interrupted):
+            if (kind := diagnose_disk_full(out_path.parent)) is not None:  # 03 R41b
+                disk_note = disk_full_note(kind, out_path.parent)
         _unlink(out_path)
         note = self._update_cwd(cwd_file)
         return ShellResult(
@@ -399,6 +492,7 @@ class ShellRunner:
             interrupted=interrupted,
             cwd_note=note,
             timed_out=timed_out,
+            disk_note=disk_note,
         )
 
     def _adopt_as_task(self, proc: subprocess.Popen, command: str, out_path: Path, cwd_file: Path) -> str:

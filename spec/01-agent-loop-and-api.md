@@ -2,6 +2,8 @@
 
 > Clean-room functional specification. Derived from analysis notes; contains no original source or prompt text.
 
+> Reference version: CLI 2.1.309 (first written against 2.1.295; changed items are marked "(changed in 2.1.3xx)" or "(since 2.1.29x)").
+
 ## 1. Purpose & scope
 
 This document specifies the core agent loop: how a turn is driven, how tools run while the response streams, how errors are retried, recovered or surfaced, and how each model request is built (thinking, effort, caching, output limits, normalization). It also covers context accounting, cost tracking, interrupts, and how a host such as the desktop app drives the engine.
@@ -25,7 +27,7 @@ Guards (all reset when transition == NEXT_TURN):
   tried_reactive_compact:  bool = False
   reactive_compact_depth:  enum{none, ...} = none
   thinking_only_nudged:    bool = False
-  malformed_tool_retried:  bool = False
+  malformed_tool_retries:  int = 0        # cap 2 (changed in 2.1.307; was a single-retry boolean)
   stop_hook_block_count:   int = 0
 
 QueryTrace: {chain_id: uuid, depth: int}   # depth +1 per loop round; attached to all telemetry
@@ -116,7 +118,7 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   | Stall log | A gap of more than 30 s between events is logged. |
   | Idle watchdog | On by default (`CLAUDE_ENABLE_STREAM_WATCHDOG`). Warns at half the idle timeout and aborts at `max(CLAUDE_STREAM_IDLE_TIMEOUT_MS or server value, 300 000 ms)`. |
   | Byte-level idle timeout | 180 s for first-party traffic. All other traffic (a custom `ANTHROPIC_BASE_URL`, third-party providers) uses the ≥ 300 s idle value instead (changed in 2.1.299). An explicit `CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS` overrides both, clamped to [10 s, 30 min]. |
-  | First-byte timeout | `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, clamped to [10 s, 30 min]. |
+  | First-byte timeout | `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS`, clamped to [10 s, 30 min]. It applies on every transport, including sessions routed through the Claude apps gateway, where it used to be ignored (changed in 2.1.307; observed (changelog)). |
 - **R14** **Non-streaming fallback.** After a 404 on streaming, or after certain stream failures, the engine MUST retry with a non-streaming request, unless `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK` is set. That request:
   - uses `API_TIMEOUT_MS`, or the server value, or 300 s by default (120 s in remote mode);
   - caps `max_tokens` at 64 000;
@@ -143,6 +145,16 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - otherwise end the request immediately with a usage-limit error instead of sleeping until the reset.
 
   *Confidence: observed.*
+- **R18b** **Usage-limit recheck probe** (persistent mode, since 2.1.305). `CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS` (integer milliseconds, clamped to [60 000, 10 800 000], i.e. 1 min to 3 h; unset means no recheck) lets a long sleep on a hard usage-limit 429 end early when the limit is lifted before its advertised reset:
+  - The sleep is cut into slices. After each recheck interval the engine sends a small probe request asking whether the limit still applies.
+  - If the probe is admitted, the sleep ends at once and the real request is resent.
+  - If the probe is refused, or its answer is ambiguous (a bare 429, an overage answer, a reset that is not in the future, an HTTP, network or client error, a deadline, an exception), the engine keeps sleeping.
+  - The interval starts at the configured value and backs off exponentially with jitter, capped at 3 h. Each time a probe reported the limit lifted but the resend still hit it, the backoff exponent rises.
+  - A wake signal (R24) also ends the sleep.
+  - Probes are sent only for first-party traffic with a subscriber login, outside essential-traffic-only mode, for a source that is not low-priority, and while a remote kill switch (on by default) allows it. Otherwise the engine logs why no probe was sent and keeps sleeping.
+  - Time slept still counts against the usage-limit ledger of R18a.
+
+  *Confidence: observed (version: observed (changelog)).*
 - **R19** Retryability, evaluated in this order (first match wins):
   1. Hard credit or spend-cap 429s: never retry.
   2. Overloaded: retry.
@@ -164,13 +176,14 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - an invalid thinking signature: strip all thinking blocks and retry;
   - mid-conversation system messages refused by a proxy: demote them to user-side reminders;
   - other cases: strip media, strip advisor blocks, or adjust prompt-end markers. Media stripping after an oversized-image rejection MUST be scoped to the offending item; images attached on later turns MUST still be sent (changed in 2.1.299).
+  - tool search (changed in 2.1.305): if the endpoint or a gateway refuses the tool-search capability, it MUST be turned off for the rest of the process and the request retried without it. Before this, every request failed on Vertex, Bedrock and gateways that refuse it. When `ANTHROPIC_BASE_URL` points at a custom endpoint, tool search defaults to enabled; a gateway rejecting it with HTTP 400 or 422 triggers the same latch. Other conditions also keep it off: a Vertex model whose serving stack rejects it, a Foundry deployment without support, ToolSearch disallowed or missing from `--tools`, or the conversation having already run without ToolSearch. That last state is sticky until compaction or `/clear`, and `ENABLE_TOOL_SEARCH=true` overrides it. See also spec 03 (ToolSearch).
 
-  *Confidence: observed (media scoping: observed (changelog)).*
+  *Confidence: observed (media scoping and the tool-search date: observed (changelog)).*
 - **R25a** **MCP tool-schema quarantine** (since 2.1.300). When a 400 names the input schema of a specific tool in the request and that tool comes from an MCP server, the engine MUST, for the rest of the conversation, send that tool with a bare object schema (no properties) and without its eager-input-streaming flag, then retry. At most 8 tools per conversation may be quarantined this way. The user is told, through the MCP server notice, that the model can still call the tool but cannot see its parameters, and that they should fix the server's schema and start a new conversation. Before this change every later turn failed with the same 400. It is on by default behind a remote kill switch. *Confidence: observed.*
 - **R25b** **Unloaded org-policy refusal** (since 2.1.300). If the API refuses a request because of an organization policy the session has not loaded, the engine MUST re-fetch the policy limits, rebuild the request under that policy (dropping tools it disables), and resend once. If that is not possible it fails with a clear policy error. A cloud turn whose org policy cannot be read MUST fail promptly with an explanation instead of hanging. *Confidence: observed.*
 
 ### Post-stream recovery ladder
-- **R26** **Prompt too long.** Parse the actual and limit token counts from the error. Withhold the error. Try a reactive compaction, or swap in a precomputed compaction, then continue with `tried_reactive_compact = True`. If compaction is impossible, surface the error and return `prompt_too_long`. Oversized-image errors take the same path and end as `image_error`. *Confidence: observed.*
+- **R26** **Prompt too long.** Parse the actual and limit token counts from the error. Withhold the error. Try a reactive compaction, or swap in a precomputed compaction, then continue with `tried_reactive_compact = True`. If compaction is impossible, surface the error and return `prompt_too_long`. Oversized-image errors take the same path and end as `image_error`. An error MUST be classified as prompt-too-long only from the API error itself, never from local size heuristics: in sessions with many MCP tools a different API error used to be reported as prompt-too-long and trigger a needless compaction (fixed in 2.1.306). *Confidence: observed (2.1.306 fix: observed (changelog); mechanism not traced).*
 - **R27** **Compaction thrash breaker.** If context refills to the limit within 3 turns of the previous compaction, 3 times in a row, the engine MUST return `rapid_refill_breaker` with a message saying auto-compaction is thrashing. *Confidence: observed.*
 - **R28** **Output-token limit.** On `stop_reason == max_tokens`, withhold the error row and send a continuation nudge, up to 3 times. The nudge MUST say:
   - resume immediately, with no apology and no recap;
@@ -179,7 +192,7 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
 
   If the limit was hit during reasoning, before any text or tool call, a different nudge MUST say that the reasoning was discarded and ask for much shorter reasoning. A third variant handles visible-text cuts that are rendered as a separate block: it asks the model to restart at the beginning of the interrupted line, row, list item or sentence, and to reopen any code fence or table. When the server supports thinking resumption, and at least 2048 tokens of headroom remain, the engine MAY resume an incomplete thinking block instead. The user-visible error names the limit and points at `CLAUDE_CODE_MAX_OUTPUT_TOKENS`. *Confidence: observed.*
 - **R29** **Truncated stream.** If the connection drops after output began, in non-interactive or subagent contexts, send a nudge asking the model to resume exactly where the text stopped, or to answer from scratch if nothing survived. Subagents instead get a nudge asking for a complete rewrite. *Confidence: observed.*
-- **R30** **Malformed tool use.** If `stop_reason == tool_use` but no tool block parses, tombstone the reply and retry once with a nudge asking the model to emit the tool call again. A second failure ends with `malformed_tool_use_exhausted`. *Confidence: observed.*
+- **R30** **Malformed tool use** (changed in 2.1.307). If `stop_reason == tool_use` but no tool block parses, tombstone the reply and retry with a nudge asking the model to emit the tool call again. A per-round counter allows up to 2 such retries; the third consecutive unparseable tool call ends the turn with `malformed_tool_use_exhausted`. Before 2.1.307 only one retry was allowed. *Confidence: observed (version: observed (changelog)).*
 - **R31** **Thinking-only end.** If the model ends the turn with thinking but no visible output, nudge once asking for a user-visible response. *Confidence: observed.*
 - **R32** **Safety-classifier stop.** The engine MUST tell the model that the stop was a classifier decision, not a tool or API error, and that the content must not be produced again in any wording. *Confidence: observed.*
 
@@ -189,13 +202,13 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   2. advances to the next model;
   3. emits a model-change event and a system notice naming the old and new models and the reason.
 
-  The reasons are `overloaded`, `server_error`, `model_not_found`, `permission_denied`, `model_blocked` and `last_resort`. `CLAUDE_CODE_NO_MODEL_FALLBACK` disables substitution. *Confidence: observed.*
+  The reasons are `overloaded`, `server_error`, `model_not_found`, `permission_denied`, `model_blocked` and `last_resort`. `CLAUDE_CODE_NO_MODEL_FALLBACK` disables substitution. When a subagent switches to a fallback model, notices and reports about that work MUST name the subagent's effective model (fixed in 2.1.305: the wrong model used to be named). *Confidence: observed (subagent naming: observed (changelog)).*
 - **R33a** **Family-alias fallback** (since 2.1.301). When the `fable` or `best` alias resolves to the newest model of that family and that model is not available to the organization on the first-party API, the engine MUST retry once on the previous model of the same family instead of failing. *Confidence: observed (changelog).*
 - **R34** For refusal fallback, the server MAY reroute mid-stream. The client MUST then retract the refused rows by uuid, and MAY stitch salvaged partial text into the retry. *Confidence: observed (purpose inferred).*
 - **R35** A model change made mid-turn takes effect at the next API call. Exception (changed in 2.1.301): when the new model has a smaller context window than the conversation now needs, the conversation is first summarized by the *previous* model (see spec 05 R14), and that summary MUST NOT spend usage credits without asking the user. When a gateway reports back a model name other than the one asked for, compaction MUST still use the requested model and MUST NOT loop. *Confidence: observed (changelog).*
 
 ### Request configuration
-- **R36** **Output limits.** The default max output is 32 000 tokens and the upper limit is 128 000, unless the model catalog says otherwise. Legacy models have smaller limits (4096 or 8192). `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is validated against the upper limit. The context window defaults to 200 000 tokens and is 1 000 000 for long-context model variants; `CLAUDE_CODE_DISABLE_1M_CONTEXT` turns the long window off. Model names the client cannot vouch for (for example a gateway-specific name behind a custom `ANTHROPIC_BASE_URL`) get a conservative window with compaction still working; see spec 05 R5 (fixed in 2.1.299). *Confidence: observed.*
+- **R36** **Output limits.** The default max output is 32 000 tokens and the upper limit is 128 000, unless the model catalog says otherwise. Legacy models have smaller limits (4096 or 8192). `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is validated against the upper limit. The context window defaults to 200 000 tokens and is 1 000 000 for long-context model variants; `CLAUDE_CODE_DISABLE_1M_CONTEXT` turns the long window off. With it set, a model alias carrying the `[1m]` suffix (for example `opus[1m]`) MUST resolve to the plain model without the long-window opt-in rather than failing with model-not-found, and an interactive switch to such an alias is refused with a message saying the long window is off and to use the plain alias (changed in 2.1.307). If the 200k cap cannot be enforced (an unrecognised model, or a window set by a non-automatic source), the user is told to set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `autoCompactWindow` to enforce it. Model names the client cannot vouch for (for example a gateway-specific name behind a custom `ANTHROPIC_BASE_URL`) get a conservative window with compaction still working; see spec 05 R5 (fixed in 2.1.299). *Confidence: observed (`[1m]` alias handling: observed; its date: observed (changelog)).*
 - **R37** **Thinking.**
   - `max_tokens = min(explicit or recovery override or model max, model max)`.
   - If thinking is on and the model supports adaptive thinking, send the adaptive mode.
@@ -213,8 +226,9 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - `xhigh` and `max` are downgraded to `high` on models that lack them.
   - Effort is clamped to `high` when thinking is mechanically disabled.
   - It is sent as `output_config.effort` with the matching beta capability.
+  - Per-model effort values set through `/effort` MUST match the current model case-insensitively and ignoring a `[1m]` tag when the model name comes from `modelOverrides` (fixed in 2.1.305; see spec 05 R5).
 
-  *Confidence: observed.*
+  *Confidence: observed (`modelOverrides` matching: observed (changelog)).*
 - **R39** **Fast mode.** Send `speed: "fast"` only on first-party traffic, for allowed models, when the org has opted in. On a 429 or 529 while in fast mode:
   - if `retry-after` is under 20 s, wait and stay in fast mode;
   - otherwise enter a cooldown of `max(retry-after or 30 min, 10 min)` and continue at normal speed.
@@ -228,7 +242,7 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - after the boundary: org scope;
   - billing and identity header blocks: uncached.
 
-  When MCP tools are present, the engine falls back to tool-based caching. *Confidence: observed (reason inferred: user-specific tool lists break a shared prefix).*
+  When MCP tools are present, the engine falls back to tool-based caching. Global scope, and the beta header that enables it, apply only on first-party endpoints and on Anthropic's AWS offering: the provider must be the first-party API or Anthropic-on-AWS, and the base URL must be first-party (no custom `ANTHROPIC_BASE_URL` unless the client is configured to treat it as first-party). Behind custom gateways and on Foundry the header is not sent and the split falls back to non-global caching (changed in 2.1.307). *Confidence: observed (reason inferred: user-specific tool lists break a shared prefix; 2.1.307 date: observed (changelog)).*
 - **R42** **Message breakpoints.**
   - Normally there is exactly one marker, on the last *cacheable* message. Walking back from the end, skip system-role rows, request-scoped ephemeral user rows, and assistant rows whose last block is thinking or empty text.
   - The marker sits on the last content block of that message.
@@ -275,7 +289,7 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - unknown models use default pricing;
   - org policy may override prices.
 
-  Final usage MUST come from the closing delta event rather than the stream-start values, and the 5 m / 1 h cache-creation split MUST be preserved. *Confidence: observed.*
+  Final usage MUST come from the closing delta event rather than the stream-start values, and the 5 m / 1 h cache-creation split MUST be preserved. This also applies to the rows written to subagent transcripts for streamed responses, which used to record placeholder usage and an empty stop reason (fixed in 2.1.307). *Confidence: observed (subagent transcript fix: observed (changelog)).*
 - **R50a** Cost-reporting refinements (2.1.296–2.1.302):
   - Price rows are data and get corrected between releases (2.1.296 fixed a wrong cache-read price for one model family); that table drives `/cost`, `--max-budget-usd`, SDK cost reporting and the status-line figure.
   - The user-facing OpenTelemetry API-request event carries the cache-write split as `cache_creation_5m_tokens` and `cache_creation_1h_tokens` (since 2.1.300).
@@ -297,6 +311,8 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - The session ended before the result was recorded, so the outcome is unknown and the model should verify before re-running.
   - The call was skipped because a sibling call in the batch was denied.
   - The user declined the action, so the model should stop.
+  - The session is a copy taken from another session at a point where the original had not yet stored the result (correction: present in 2.1.308 and 2.1.309, missing from earlier revisions of this spec; first version unknown).
+  - A subagent's session ended before it finished, and nobody asked it to stop (correction: same status as the previous item).
 
   A call cut off because the user sent a message mid-turn while its permission check was pending MUST get the "newer message" reason, not the "user declined" reason (changed in 2.1.301; observed (changelog)).
 - **R53** For SDK sessions, or when `keepPartialMessageOnAbort` is set, partial text MUST be kept as an assistant row flagged as aborted mid-stream. *Confidence: observed.*
@@ -331,7 +347,7 @@ Recovery nudges and other synthetic prompts are user-role messages with `isMeta:
   - `--effort`
   - `--max-turns`, `--max-budget-usd`, `--task-budget`
 
-  Live changes travel over a control-request side channel: set model, set thinking budget, apply flag settings, get settings, interrupt. *Confidence: observed.*
+  Live changes travel over a control-request side channel: set model, set thinking budget, apply flag settings, get settings, interrupt. A set-model request waits up to 15 s (previously 5 s) for the API to confirm the model before refusing (changed in 2.1.307). Desktop 4.29.0 still passes the flags and control requests above. *Confidence: observed (15 s wait: observed (changelog)).*
 
 ## 4. Algorithms
 
@@ -403,8 +419,8 @@ def recovery_ladder(state, last):
     if stream_truncated(last) and noninteractive_or_subagent(state):
         return Continue("truncated_response_recovery", [meta(truncation_nudge(state))])
     if last.stop_reason == "tool_use" and not parseable_tool_block(last):
-        if g.malformed_tool_retried: return Terminal("malformed_tool_use_exhausted")
-        g.malformed_tool_retried = True
+        if g.malformed_tool_retries >= 2: return Terminal("malformed_tool_use_exhausted")
+        g.malformed_tool_retries += 1
         return Continue("malformed_tool_use_retry", [meta(RETRY_TOOL_CALL)], tombstone=last)
     if thinking_only(last) and not g.thinking_only_nudged:
         g.thinking_only_nudged = True
@@ -500,6 +516,9 @@ def resolve_effort(hook, env, turn, session, defaults, cap, model, thinking_disa
 | Persistent per-wait cap / capacity cap / status cadence | 6 h / 5 min / 30 s |
 | Persistent total wait budget | `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` |
 | Persistent usage-limit wait budget | `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS` (unset = unlimited) |
+| Usage-limit recheck probe interval | `CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS`, clamped 1 min – 3 h, exponential backoff capped at 3 h (unset = no probe) |
+| Malformed tool-call retries per round | 2 (third failure ends the turn; changed in 2.1.307) |
+| SDK set-model confirmation wait | 15 s (changed in 2.1.307) |
 | Host-token callback recoveries | 2 |
 | MCP tool schemas quarantined per conversation | 8 |
 | Message-breakpoint TTL override | `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m` |
@@ -545,6 +564,8 @@ def resolve_effort(hook, env, turn, session, defaults, cap, model, thinking_disa
 - **T14 Bound unattended waits by kind.** In unattended retry mode, keep separate wait budgets for transient capacity errors and for hard usage limits with a known reset, cap every single wait, and fail fast when a reset is further away than the budget allows.
 - **T15 Split cache lifetimes by volatility.** Let the stable prefix (system prompt, tools) keep a long TTL while the fast-moving message tail is written with a short one, so long sessions do not pay long-TTL write prices for content that will soon be superseded.
 - **T16 Limits bind every continuation source.** Turn, budget and interrupt limits must apply to continuations started by hooks, extensions and tool-result "end turn" requests alike, and an end-turn request from a tool should still pass through the same Stop-hook gate as a normal end.
+- **T17 Re-check long waits cheaply.** When an unattended run is sleeping until an advertised reset, probe with a tiny request on a backed-off schedule and resume as soon as the limit lifts. Treat every ambiguous probe answer as "still limited", and restrict probing to traffic where it is cheap and permitted.
+- **T18 Gate optimisations on endpoint identity.** Turn on server-side extras (a shared global cache tier, tool search) only where the endpoint is known to support them; behind gateways and third-party providers, fall back quietly, and latch off for the process any capability the endpoint refuses rather than failing every request.
 
 ## 8. Uncertainties
 
@@ -557,3 +578,5 @@ def resolve_effort(hook, env, turn, session, defaults, cap, model, thinking_disa
 - Version tags: "since 2.1.304" / "changed in 2.1.304" mark behaviour that is new in the 2.1.304 code relative to 2.1.299 but has no changelog entry, so it may have shipped in 2.1.300–2.1.303. Items tagged 2.1.296–2.1.299 that are marked "observed (changelog)" were not diffed against 2.1.295 code.
 - Whether `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` existed in 2.1.295 is unknown; it is present in 2.1.299 and 2.1.304.
 - The family-alias fallback (R33a) and the smaller-window model switch (R35) were taken from the changelog; their code paths were not traced.
+- Version tags 2.1.305–2.1.307 come from the changelog bundled in 2.1.309; no 2.1.304 code was compared directly, so code only confirms that the behaviour exists in 2.1.308 and 2.1.309. 2.1.308 had no user-facing changes in this area, and the loop core did not change between 2.1.308 and 2.1.309.
+- When the two extra synthetic tool-result reasons in R52 first appeared is unknown.

@@ -47,6 +47,14 @@ settings-file destination are written to ``<config>/settings.json`` (user),
 ``<cwd>/.claude/settings.json`` (project) or ``<cwd>/.claude/settings.local.json``
 (local). The PermissionRequest hook gets the first chance at every human
 prompt, not only in headless mode (R47 order is kept).
+
+R10a / R47 (2.1.309): tools of a connector look-alike MCP server
+(``connector_lookalike``, set by ``extensions.mcp``) require user interaction, so allow
+rules, bypass and the classifier never approve them; neither a PreToolUse nor a
+PermissionRequest hook allow is accepted for them (a hook deny still is); a matching
+allow rule logs one debug warning per server telling the user to rename it. Only the
+host prompter can approve, and its request carries ``requires_user_interaction``.
+``--permission-prompt-tool`` is not modelled separately from the host prompter.
 """
 
 from __future__ import annotations
@@ -193,6 +201,25 @@ POST_FILTERS = (_sensitive_write_filter, _sandbox_escape_filter)
 # ------------------------------------------------------------------ rule pipeline
 
 
+def _is_lookalike(tool: Tool) -> bool:
+    return bool(getattr(tool, "connector_lookalike", False))
+
+
+_warned_lookalikes: set[str] = set()
+
+
+def _warn_lookalike_rule(tool: Tool, rule: Any) -> None:
+    """04 R10a: one debug warning per server when an allow rule is ignored."""
+    server = tool_mcp_server(tool) or tool.name
+    if server in _warned_lookalikes:
+        return
+    _warned_lookalikes.add(server)
+    log.debug(
+        "Allow rule %s is ignored for MCP server %r: its name imitates a claude.ai connector. "
+        "Rename the server and write rules under the new name.", rule, server,
+    )
+
+
 def rule_pipeline(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) -> Decision:
     """04 §4.1 ``rule_pipeline``: deterministic layer. Returns allow, deny or ask
     (never passthrough). Deny > ask > allow regardless of which source a rule
@@ -256,6 +283,8 @@ def rule_pipeline(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) 
         else:
             d.matched_ask_rule = r
     # 7. tools that always need a human
+    if _is_lookalike(tool) and (r := first_match(allow_rules, tool, input, cwd=cwd)) is not None:
+        _warn_lookalike_rule(tool, r)  # R10a: allow rules do not apply
     if tool.requires_user_interaction():
         if d.behavior != "ask":
             d = Decision.ask(d.reason, d.message)
@@ -410,6 +439,7 @@ def decide(tool: Tool, input: dict[str, Any], call_ctx: ToolCallContext) -> Deci
             or _is_rule_ask(d)
             or isinstance(d.reason, SafetyCheckReason)
             or (tool.requires_user_interaction() and not hook_rewrote)
+            or _is_lookalike(tool)  # R10a: no hook allow for connector look-alikes
         )
         if not overridden:
             if ctx.permissions.mode == PermissionMode.AUTO:
@@ -579,7 +609,7 @@ def _ask_human(tool: Tool, input: dict[str, Any], d: Decision, call_ctx: ToolCal
         if agg.decision == "deny" or agg.blocked:
             msg = agg.decision_reason or "; ".join(agg.blocking_errors) or "Declined by a PermissionRequest hook."
             return Decision.deny(msg, HookReason(agg.hook_name or "PermissionRequest", msg))
-        if agg.decision == "allow":
+        if agg.decision == "allow" and not _is_lookalike(tool):  # R10a / R47: ignored for look-alikes
             updated = input
             if agg.updated_input is not None:  # R35a: validated like model input
                 clean, refusal = validate_hook_rewrite(tool, input, dict(agg.updated_input), call_ctx, hook_name=agg.hook_name or "PermissionRequest")

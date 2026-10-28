@@ -68,7 +68,8 @@ Layering (lower layers never import higher ones at module import time):
    `current_items`, then `build_model_request` assembles: system blocks from
    `SystemPromptBuilder` (shared sections → boundary → session sections),
    `to_api_messages` (attachments rendered, pairing repaired, media capped), tool
-   schemas (deferred ones hidden unless discovered), one cache breakpoint, model /
+   schemas (deferred ones hidden unless discovered while tool search is on, all inline
+   when it is off, 01 R25), one cache breakpoint, model /
    thinking / effort / max_tokens. Afterwards the loop publishes `cache_safe_params`,
    `prefix_tokens` and (main thread) `rendered_system_prompt` (see §8).
 5. **Stream (01 R2.5-6).** `call_with_retries` yields raw stream events (and
@@ -185,6 +186,11 @@ Packages that may not import each other at module level share state through
 | `loop_items` | `loop.query` (turn end) | `session.Engine` keeps history after compaction rewrites | - |
 | `skill_hook_budget` | `session` (`extensions.skills.SkillHookBudget`) | `context.attachments` skill-listing producer (notice to warn the user) | 04 R39b, 07 R15a |
 | `mcp_schema_quarantine` | `api.retry` (400 on an MCP tool schema) | `api.request.tool_schemas` (bare schema for the rest of the conversation) | 01 R25a |
+| `tool_search_latched_off`, `ran_without_tool_search` | `api.retry` (endpoint refused tool search); `api.request.tool_search_active` (sticky, cleared by compaction) | `api.request.tool_schemas` (deferred tools inline, no ToolSearch) | 01 R25 |
+| `usage_limit_probe`, `usage_limit_probe_enabled` | host | `api.retry` (usage-limit recheck probe and its kill switch) | 01 R18b |
+| `provider`, `base_url_first_party` | host | `api.caching.global_cache_allowed` via `SystemPromptBuilder` (global cache scope only first-party) | 01 R41 |
+| `mcp_possibly_run` | `extensions.mcp` (session lost, call not repeated) | diagnostics | 07 R22a |
+| `get_task_guided` | `tools.pipeline` (first invented `GetTask` call) | `tools.pipeline` (guidance not repeated) | 06 R43c |
 | `hook_rewrite_dropped_keys` | `permissions.pipeline.validate_hook_rewrite` | diagnostics | 04 R35a |
 | `forks_disabled`, `forks_off_noninteractive` | host | `agents.launcher.forks_enabled` (forks default on) | 06 R26 |
 | `agent_definition` | `agents.launcher` (child) | `compaction.controller` (subagent `autoCompactWindow` ceiling) | 05 R5a |

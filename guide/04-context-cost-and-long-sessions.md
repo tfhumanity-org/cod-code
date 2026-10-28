@@ -1,7 +1,7 @@
 # 04 — Context, cost and long sessions
 
-> Behaviour described here is as of Claude Code CLI **2.1.304** (desktop app 3.1623.0) and may change in later builds.
-> Citations point into `spec/`: `[05 R12]` = requirement R12 of `spec/05-*.md`; `[05#T3]` = takeaway T3; `[05 §4.1]` = section 4.1; `[Δ16]` = item 16 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overview is `spec/CHANGES-2.1.295-to-2.1.304.md`.
+> Behaviour described here is as of Claude Code CLI **2.1.309** (desktop app 4.29.0) and may change in later builds.
+> Citations point into `spec/`: `[05 R12]` = requirement R12 of `spec/05-*.md`; `[05#T3]` = takeaway T3; `[05 §4.1]` = section 4.1; `[Δ16]` = item 16 of `spec/CHANGES-2.1.236-to-2.1.295.md`. "(inferred)" marks advice that follows from the spec but is not stated in it. Changes since 2.1.295 are cited by the spec requirement that describes them; the overviews are `spec/CHANGES-2.1.295-to-2.1.304.md` and `spec/CHANGES-2.1.304-to-2.1.309.md`.
 
 > **TL;DR**
 > - **The prompt cache is where the money goes.** Keep the conversation prefix stable and don't leave long gaps. Subscription main threads get a 1-hour cache; API-key users get 5 minutes [01 R44].
@@ -17,11 +17,11 @@
 
 Each request is made of the following parts, in order:
 
-1. **Fixed prefix.** The system prompt, then tool definitions. The static part of the system prompt is cached at global scope. Your per-org and per-session parts come after a cache boundary [01 R41] [02 §2.2].
+1. **Fixed prefix.** The system prompt, then tool definitions. The static part of the system prompt is cached at global scope. Your per-org and per-session parts come after a cache boundary [01 R41] [02 §2.2]. Since 2.1.307 global scope applies only on first-party endpoints and Anthropic-on-AWS: behind a custom `ANTHROPIC_BASE_URL` gateway or on Foundry it isn't used, and caching falls back to non-global scope [01 R41] [01#T18]. Expect somewhat lower cache reuse across sessions behind a gateway (inferred).
 2. **Context attachments.** These are not in the system prompt. Environment, git snapshot, date, model identity and instruction files (CLAUDE.md, rules, AGENTS.md, memory index) all arrive as messages in the transcript. They are re-sent only when something changes [02 R10–R16] [Δ16].
 3. **The conversation.** Your prompts, the model's replies, and every tool call and result. This is the part that grows.
 
-The harness counts usage from the last real API usage figure, then adds a character estimate for anything newer: about 4 chars per token, 2 for JSON, and a flat 2,000 per image [05 R1–R2]. A turn whose input exceeds 200k tokens gets flagged as large [05 R4].
+The harness counts usage from the last real API usage figure, then adds a character estimate for anything newer: about 4 chars per token, 2 for JSON, JSONL and JSONC, and a flat 2,000 per image. A PDF or other `document` block also counts a flat 2,000 unless it carries a text source, in which case its text is estimated [05 R1–R2]. A long PDF can therefore be under-counted until the next real usage figure arrives (inferred). A turn whose input exceeds 200k tokens gets flagged as large [05 R4].
 
 **Practical consequences:**
 - Most of the window is spent on tool results, not on chat. A single verbose test run can cost more than an hour of discussion.
@@ -83,12 +83,12 @@ The thresholds come from the effective window, which is the window minus an outp
 
 Overrides, highest precedence first [05 R5]:
 - the env var `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (clamped to 100k–1M);
-- the setting `modelSettings.<model>.autoCompactWindow` for the current model, falling back to a top-level `autoCompactWindow`. Each takes `"auto"` or a token count from 100k to 1M, and the per-model key also matches dated, `[1m]`, Bedrock and Vertex spellings of the model;
+- the setting `modelSettings.<model>.autoCompactWindow` for the current model, falling back to a top-level `autoCompactWindow`. The per-model key takes `"auto"` or a token count from 100k to 1M; the **top-level key takes only a token count** (an earlier revision of this guide said both accept `"auto"`). The per-model key also matches dated, `[1m]`, Bedrock and Vertex spellings of the model, and since 2.1.305 it matches a `modelOverrides` name that differs only in letter case or a `[1m]` tag;
 - **`/autocompact [auto|<tokens>]`** writes that per-model setting for you, and `auto` restores the default. It works in `-p` and the SDK too [05 R5b].
 
 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` can only lower the threshold. `DISABLE_AUTO_COMPACT` / `autoCompactEnabled: false` turn off the automatic path only; `DISABLE_COMPACT` turns off manual compaction too [05 R5, R7]. A subagent can compact earlier than you through `autoCompactWindow` in its definition, which acts as a ceiling [05 R5a] (chapter 06).
 
-Large-window models that are billed differently above 200k are clamped to a 200k compaction window by default [05 R5]. A 1M window is not "free context": a long-prompt price tier applies [01 R50] [Δ15].
+Large-window models that are billed differently above 200k are clamped to a 200k compaction window by default [05 R5]. A 1M window is not "free context": a long-prompt price tier applies [01 R50] [Δ15]. `CLAUDE_CODE_DISABLE_1M_CONTEXT` turns the long window off; since 2.1.307 a `[1m]` alias such as `opus[1m]` then resolves to the plain model instead of failing, and an interactive switch to such an alias is refused with a message pointing at the plain alias [01 R36].
 
 **Behind a gateway?** A model name the client can't vouch for (for example a custom name behind `ANTHROPIC_BASE_URL`) now gets a conservative window, so compaction fires before the server rejects the prompt. Before 2.1.299 such sessions failed near 200k. `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT` turns this off; set `autoCompactWindow` instead if you know the real window [05 R5] [01 R36].
 
@@ -119,10 +119,11 @@ The default summary covers:
 - Files beyond the five most recent.
 - **The read ledger.** It is cleared, so the agent must re-read a file before editing it again [05 R21] [03 R17].
 - Nuance you only expressed by approving things.
+- **The opening stretch, if the summary call overflowed.** The harness then drops the oldest rounds and retries; the continuation message says the start of the session isn't covered and tells the model to say so plainly rather than guess if the task depends on it. Locally it adds that the full transcript still holds that part [05 R18] [05#T18]. Since 2.1.305 cloud sessions and agent-team teammates get this note too. If the agent tells you it can't see the beginning, restate what matters (inferred).
 
 ### Circuit breakers you might hit
 - **3 consecutive failures:** auto-compaction is off for the session [05 R11].
-- **Thrash:** if the context refills to the threshold within 3 turns, 3 times in a row, auto-compaction stops and you're told a file or output is probably too large [05 R13] [01 R27]. When you see this, the fix is upstream: smaller reads, filtered output, delegation.
+- **Thrash:** if the context refills to the threshold within 3 turns, 3 times in a row, auto-compaction stops and you're told a file or output is probably too large [05 R13] [01 R27]. Since 2.1.307 a turn heavy with PDF pages, images or other bulky tool output no longer sets it off by mistake [05 R13]. When you see this, the fix is upstream: smaller reads, filtered output, delegation.
 
 ## 4. Manual compaction and phrasing durable constraints
 

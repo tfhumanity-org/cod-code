@@ -106,13 +106,24 @@ def test_truncated_stream_interactive_surfaces(ctx, scripted):
     assert reason == TerminalReason.API_ERROR
 
 
-def test_malformed_tool_use_retried_once_then_exhausted(ctx, scripted):
+def test_malformed_tool_use_retried_twice_then_exhausted(ctx, scripted):
     bad = lambda: turn(call("Read", id="t1"), raw_tool_json={"t1": "{bad json"})  # noqa: E731
-    scripted.add(bad(), turn(call("Read", id="t1"), raw_tool_json={"t1": "{bad"}))
+    scripted.add(bad(), bad(), bad())
     events, reason = drive([Message.user("go")], ctx, deps=make_deps())
-    assert reason == TerminalReason.MALFORMED_TOOL_USE_EXHAUSTED  # 01 R30
-    assert sum(isinstance(e, TombstoneEvent) for e in events) >= 1
+    assert reason == TerminalReason.MALFORMED_TOOL_USE_EXHAUSTED  # 01 R30: the third failure ends the turn
+    assert len(scripted.requests) == 3
+    assert sum(isinstance(e, TombstoneEvent) for e in events) >= 2
     assert "could not be parsed" in str(scripted.requests[1].messages)
+    assert "could not be parsed" in str(scripted.requests[2].messages)
+
+
+def test_malformed_tool_use_second_retry_can_succeed(ctx, scripted):
+    from wp1_fakes import FakeExecutor
+
+    bad = lambda: turn(call("Read", id="t1"), raw_tool_json={"t1": "{bad"})  # noqa: E731
+    scripted.add(bad(), bad(), turn(call("Read", {"a": 1}, id="t2")), say("ok"))
+    _, reason = drive([Message.user("go")], ctx, deps=make_deps(lambda: FakeExecutor({"Read": lambda i: "x"})))
+    assert reason == TerminalReason.COMPLETED  # 01 R30 (2.1.307): two retries allowed
 
 
 def test_malformed_then_good_tool_use(ctx, scripted):

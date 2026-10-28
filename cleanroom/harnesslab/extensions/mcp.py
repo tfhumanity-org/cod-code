@@ -5,9 +5,10 @@ Implements spec 07 §2.5 (server config types; tool name
 ``[A-Za-z0-9_-]`` -> ``_``), R16 (managed servers: http/sse + https only, no
 ``${VAR}`` expansion, no control chars), R18 + §4.3 (flatten top-level
 ``oneOf``/``anyOf``; drop only tools whose schema the API would reject; cap
-descriptions at ``CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH``, default 4096 - 16,384 on a
-first-party API path, and no cap for Anthropic first-party servers - since 2.1.296;
-strip tool-invocation-like markup), R18a (result ``_meta["claude/endTurn"]`` ends the
+descriptions sent up front at ``CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH``, default 4096
+since 2.1.296, and those of tools loaded later through tool search at 16,384 (2.1.309
+correction of the earlier "first-party path" reading); no cap for Anthropic
+first-party servers; strip tool-invocation-like markup), R18a (result ``_meta["claude/endTurn"]`` ends the
 turn; ``_meta["claude/endTurnHonorsStopHooks"]`` ends it through Stop hooks, which may
 veto - ``ToolOutput.end_turn = "completed_via_stop_hooks"``, handled by ``loop.query``), R19 (connect backoff 500/1500/4000 ms; batches 3
 local / 20 remote; non-blocking by default with an ``alwaysLoad`` blocking
@@ -37,12 +38,24 @@ Design choices
   ``CallToolResult``-shaped dict ``{"content": [...], "_meta": {...}, "isError": bool}``;
   only the dict form can carry the R18a end-turn flags. The server-gated variant
   that cancels the end-turn when a sibling call errored (default off) is not modelled.
-* First-party status is a config flag (``McpServerConfig.first_party``) and the
-  first-party API path a ``register_tools`` argument; how the real client detects
-  either is not specified.
+* First-party status is a config flag (``McpServerConfig.first_party``); how the real
+  client detects it is not specified. Whether a tool is "loaded through tool search"
+  is decided at registration: deferred (not ``alwaysLoad``) and ``register_tools(...,
+  tool_search=True)`` (the default; pass ``False`` when tool search is off, 01 R25).
 * Idle timeouts need transport progress events, which the Protocol does not
   carry yet; ``tool_timeouts`` computes the values and ``McpTool`` enforces the
   total timeout and abort.
+
+* 07 R22a session loss (2.1.307): a transport signals a lost / expired session with
+  ``McpSessionLost(possibly_executed=...)``; the tool calls ``transport.recover_session()``
+  when present and retries **once**. When the call may already have reached the server,
+  only tools annotated ``readOnlyHint`` or ``idempotentHint`` are retried; others end
+  with an "outcome unknown" error and are listed in ``ctx.extra["mcp_possibly_run"]``.
+* 04 R10a / 07 R17a connector look-alikes (2.1.309): a server whose normalized name
+  starts with ``claude_ai_`` but whose type is not ``claudeai-proxy`` (the hosted
+  connector) and that the host did not register itself (``source`` ``dynamic`` or
+  ``host``) gets ``McpTool.connector_lookalike``; such tools require user interaction,
+  so no rule, hook or mode can approve them (``permissions.pipeline``).
 
 Deferred (documented gaps)
 --------------------------
@@ -66,7 +79,7 @@ from harnesslab.tools.base import Tool, ToolCallContext, ToolOutput
 from harnesslab.types import ImageBlock, TextBlock
 
 DESCRIPTION_CAP = 4096  # was 2048 before 2.1.296 (07 R18)
-FIRST_PARTY_PATH_DESCRIPTION_CAP = 16_384
+DEFERRED_DESCRIPTION_CAP = 16_384  # tools loaded through tool search (07 R18 correction)
 META_END_TURN = "claude/endTurn"
 META_END_TURN_VIA_STOP_HOOKS = "claude/endTurnHonorsStopHooks"
 DEFAULT_OUTPUT_TOKENS = 25_000
@@ -84,6 +97,13 @@ LOCAL_TYPES = frozenset({"stdio", "sdk", "sse-ide", "ws-ide"})
 UNKNOWN_OUTCOME_TEXT = (
     "The MCP tool call was interrupted before it returned. Its outcome is unknown: it may or may not "
     "have taken effect. Verify the current state before assuming it succeeded or running it again."
+)
+
+
+SESSION_LOST_TEXT = (  # 07 R22a
+    "The connection to the MCP server was lost during this call, and the call was not repeated because it "
+    "may already have run. Its outcome is unknown. Verify the current state before assuming it succeeded "
+    "or running it again."
 )
 
 
@@ -116,6 +136,19 @@ class McpToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
+    annotations: dict[str, Any] = field(default_factory=dict)  # readOnlyHint, idempotentHint, ...
+
+
+class McpSessionLost(Exception):
+    """07 R22a: the transport's session expired or its connection closed mid-call."""
+
+    def __init__(self, message: str = "MCP session lost", *, possibly_executed: bool = True) -> None:
+        super().__init__(message)
+        self.possibly_executed = possibly_executed
+
+
+class McpOutcomeUnknown(Exception):
+    """07 R22a: not retried because the call may already have run."""
 
 
 class McpTransport(Protocol):
@@ -153,6 +186,17 @@ def normalize_server_name(name: str, *, hosted: bool = False) -> str:
     if hosted:
         out = re.sub(r"_+", "_", out)
     return out
+
+
+CONNECTOR_PREFIX = "claude_ai_"
+HOST_REGISTERED_SOURCES = frozenset({"dynamic", "host"})
+
+
+def is_connector_lookalike(server: "McpServerConfig") -> bool:
+    """04 R10a / 07 R17a: named like a hosted connector without being one."""
+    if server.type == "claudeai-proxy" or server.source in HOST_REGISTERED_SOURCES:
+        return False
+    return normalize_server_name(server.name).startswith(CONNECTOR_PREFIX)
 
 
 def mcp_tool_name(server: str, tool: str) -> str:
@@ -368,6 +412,7 @@ class McpTool(Tool):
         self.name = name or mcp_tool_name(server.name, spec.name)  # type: ignore[misc]
         # whole normalized server name: rules match on it, never on a prefix (04 R10, 07 R17)
         self.mcp_server_name = normalize_server_name(server.name)
+        self.connector_lookalike = is_connector_lookalike(server)  # 04 R10a / 07 R17a
         self.input_schema = schema if schema is not None else spec.input_schema  # type: ignore[misc]
         self._description = description if description is not None else spec.description
         self.always_load = server.always_load  # type: ignore[misc]
@@ -375,6 +420,26 @@ class McpTool(Tool):
 
     def description(self, ctx: Any = None) -> str:
         return self._description or self.name
+
+    def requires_user_interaction(self) -> bool:
+        return self.connector_lookalike  # a person approves every call (04 R10a)
+
+    def safe_to_repeat(self) -> bool:
+        """07 R22a: read-only or declared idempotent."""
+        ann = self.spec.annotations or {}
+        return ann.get("readOnlyHint") is True or ann.get("idempotentHint") is True
+
+    def _call_transport(self, input: dict[str, Any]) -> list[dict[str, Any]] | dict[str, Any]:
+        """One call, with the 07 R22a recover-and-retry-once rule."""
+        try:
+            return self.transport.call_tool(self.spec.name, dict(input))
+        except McpSessionLost as e:
+            recover = getattr(self.transport, "recover_session", None)
+            if callable(recover):
+                recover()
+            if e.possibly_executed and not self.safe_to_repeat():
+                raise McpOutcomeUnknown(str(e)) from e
+            return self.transport.call_tool(self.spec.name, dict(input))
 
     def prompt(self, model_id: str = "", lean: bool = True) -> str:
         return self.description()
@@ -400,7 +465,7 @@ class McpTool(Tool):
 
         def work() -> None:
             try:
-                box["blocks"] = self.transport.call_tool(self.spec.name, dict(input))
+                box["blocks"] = self._call_transport(input)
             except Exception as e:  # noqa: BLE001 - surfaced as a tool error
                 box["error"] = e
             done.set()
@@ -418,6 +483,12 @@ class McpTool(Tool):
                 return self._background(done, box, call_ctx)
             if waited_ms >= total_ms:
                 return ToolOutput(data=f"The MCP tool timed out after {int(total_ms)} ms. " + UNKNOWN_OUTCOME_TEXT, is_error=True)
+        if isinstance(box.get("error"), McpOutcomeUnknown):  # 07 R22a
+            ctx.extra.setdefault("mcp_possibly_run", []).append(self.name)
+            return ToolOutput(
+                data=SESSION_LOST_TEXT,
+                is_error=True,
+            )
         if "error" in box:
             return ToolOutput(data=f"MCP tool error: {box['error']}", is_error=True)
         return self._finish(box.get("blocks") or [])
@@ -448,14 +519,22 @@ class McpTool(Tool):
         )
 
 
+def max_description_length(env: Mapping[str, str], *, loaded_through_tool_search: bool) -> int:
+    """07 R18: 16,384 for a deferred tool loaded on demand; otherwise the up-front cap
+    ``CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`` (default 4096)."""
+    if loaded_through_tool_search:
+        return DEFERRED_DESCRIPTION_CAP
+    return env_int(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", DESCRIPTION_CAP, lo=1)
+
+
 def register_tools(
-    server: McpServerConfig, transport: McpTransport, *, env: Mapping[str, str] | None = None, first_party_api: bool = False
+    server: McpServerConfig, transport: McpTransport, *, env: Mapping[str, str] | None = None, tool_search: bool = True
 ) -> tuple[list[Tool], list[str]]:
     """``(tools, degraded_tool_names)`` (07 §4.3). A bad schema drops only that tool.
     Descriptions are capped (07 R18) unless the server is first-party."""
     env = env or {}
-    default_cap = FIRST_PARTY_PATH_DESCRIPTION_CAP if first_party_api else DESCRIPTION_CAP
-    cap: int | None = None if server.first_party else env_int(env, "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", default_cap, lo=1)
+    deferred = tool_search and not server.always_load
+    cap: int | None = None if server.first_party else max_description_length(env, loaded_through_tool_search=deferred)
     no_prefix = server.type == "sdk" and env_truthy(env, "CLAUDE_AGENT_SDK_MCP_NO_PREFIX")
     tools: list[Tool] = []
     degraded: list[str] = []

@@ -263,3 +263,73 @@ def test_snapshot_capture_timeout_never_waits_on_leftover_processes(tmp_path):
     else:
         os.kill(leftover, signal.SIGKILL)
         pytest.fail("capture left the login shell's background process running")
+
+
+# ---------------------------------------------------------------- 2.1.305-2.1.309 (03 R41b, 04 R41c)
+
+
+def test_disk_full_classification_and_note(tmp_path, monkeypatch):
+    import errno
+
+    from harnesslab.tools import shell
+
+    assert shell.diagnose_disk_full(tmp_path) is None  # a healthy volume
+
+    def full(directory):
+        raise OSError(errno.EDQUOT, "Disc quota exceeded")
+
+    monkeypatch.setattr(shell, "_probe_write", full)
+    assert shell.diagnose_disk_full(tmp_path) == "quota"
+    note = shell.disk_full_note("no_inodes", tmp_path)
+    assert "inodes" in note and "CLAUDE_CODE_TMPDIR" in note and "may not have run" in note
+    assert "Ask the user before deleting" in note
+    assert shell.classify_disk_error(OSError(errno.EACCES, "denied"), tmp_path) is None
+
+
+def test_bash_reports_disk_full_after_a_failed_command(sctx, monkeypatch):
+    import errno
+
+    from harnesslab.tools import shell
+
+    def full(directory):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(shell, "_probe_write", full)
+    o, t = run_bash(sctx, command="exit 1")
+    assert "disk is full" in t or "inodes" in t  # 03 R41b
+    assert "CLAUDE_CODE_TMPDIR" in t
+    o, t = run_bash(sctx, command="echo fine")
+    assert "CLAUDE_CODE_TMPDIR" not in t  # only diagnosed when the command failed
+
+
+def test_harness_tmpdir_override(sctx, tmp_path):
+    from harnesslab.tools.shell import harness_tmpdir
+
+    assert harness_tmpdir({"CLAUDE_CODE_TMPDIR": str(tmp_path)}) == tmp_path
+    sctx.env = {"CLAUDE_CODE_TMPDIR": str(tmp_path)}
+    assert runner(sctx).run("echo hi").stdout.strip() == "hi"
+
+
+def test_sandbox_wrapper_without_confinement_refuses(sctx, tmp_path):
+    from harnesslab.tools.shell import SandboxRefused, wrapper_confines
+
+    marker = tmp_path / "ran"
+
+    class Passthrough:
+        def wrap(self, script, cfg):
+            return ["bash", "-c", script], {}
+
+    class Confining:
+        def wrap(self, script, cfg):
+            return ["env", "SANDBOXED=1", "bash", "-c", script], {}
+
+    assert not wrapper_confines([], "x") and not wrapper_confines(["x"], "x")
+    assert wrapper_confines(["sandbox-exec", "-p", "p", "bash", "-c", "x"], "x")
+    sctx.extra["sandbox"] = (Passthrough(), None)
+    with pytest.raises(SandboxRefused):
+        runner(sctx).run(f"touch {marker}")
+    assert not marker.exists()  # 04 R41c: nothing ran
+    o, t = run_bash(sctx, command=f"touch {marker}")
+    assert o.result.tool_results()[0].is_error and "unconfined" in t and not marker.exists()
+    sctx.extra["sandbox"] = (Confining(), None)
+    assert runner(sctx).run("echo $SANDBOXED").stdout.strip() == "1"

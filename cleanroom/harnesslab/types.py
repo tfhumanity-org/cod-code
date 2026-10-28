@@ -150,12 +150,24 @@ class ImageBlock:
 
 @dataclass
 class DocumentBlock:
+    """A ``document`` block: base64 data (a PDF, say) or, with ``text`` set, a plain
+    text source. ``title`` is usually the file name."""
+
     media_type: str
-    data: str  # base64
+    data: str  # base64 (unused when ``text`` is set)
+    text: str | None = None
+    title: str | None = None
     type: ClassVar[str] = "document"
 
     def to_api(self) -> dict[str, Any]:
-        return {"type": "document", "source": {"type": "base64", "media_type": self.media_type, "data": self.data}}
+        if self.text is not None:
+            source = {"type": "text", "media_type": self.media_type or "text/plain", "data": self.text}
+        else:
+            source = {"type": "base64", "media_type": self.media_type, "data": self.data}
+        out: dict[str, Any] = {"type": "document", "source": source}
+        if self.title:
+            out["title"] = self.title
+        return out
 
 
 @dataclass
@@ -219,7 +231,9 @@ def block_from_api(d: dict[str, Any]) -> ContentBlock:
         return ImageBlock(s.get("media_type", ""), s.get("data", ""))
     if t == "document":
         s = d.get("source", {})
-        return DocumentBlock(s.get("media_type", ""), s.get("data", ""))
+        if s.get("type") == "text":
+            return DocumentBlock(s.get("media_type", ""), "", text=str(s.get("data", "")), title=d.get("title"))
+        return DocumentBlock(s.get("media_type", ""), s.get("data", ""), title=d.get("title"))
     if t == "tool_reference":
         return ToolReferenceBlock(d.get("tool_name", ""))
     raise ValueError(f"unknown content block type: {t!r}")

@@ -337,6 +337,22 @@ def test_build_fork_is_cache_identical(ctx):
         build_fork(child, items, "again")
 
 
+def test_fork_placeholders_name_the_launching_call(ctx):
+    from harnesslab.agents.launcher import FORK_SELF_PLACEHOLDER, FORK_SIBLING_PLACEHOLDER
+
+    a1 = Message.assistant([ToolUseBlock("t1", "Agent", {}), ToolUseBlock("t2", "Agent", {}), ToolUseBlock("t3", "Read", {})])
+    texts = {}
+    for launcher_id in ("t1", "t2"):
+        _, items = build_fork(ctx, [Message.user("hi"), a1], "x", launcher_call_id=launcher_id)
+        texts[launcher_id] = {b.tool_use_id: b.content for b in items[-1].content if isinstance(b, ToolResultBlock)}
+    assert texts["t1"] == {"t1": FORK_SELF_PLACEHOLDER, "t2": FORK_SIBLING_PLACEHOLDER, "t3": FORK_SIBLING_PLACEHOLDER}  # 06 R26a
+    assert texts["t2"]["t2"] == FORK_SELF_PLACEHOLDER and texts["t2"]["t1"] == FORK_SIBLING_PLACEHOLDER
+    b1 = Message.assistant([ToolUseBlock("w1", "Workflow", {}), ToolUseBlock("r1", "Read", {})])
+    _, items = build_fork(ctx, [Message.user("hi"), b1], "x", launcher_call_id="w1")
+    first = items[-1].content[0]
+    assert "Workflow" in first.content and "parent" in first.content  # launched from a non-Agent tool
+
+
 def test_fork_launch_gated_and_async(ctx, scripted):
     ctx.env = {"CLAUDE_CODE_FORK_SUBAGENT": "0"}  # 06 R26: on by default, "0" opts out
     with pytest.raises(LaunchRefused, match="not enabled"):
