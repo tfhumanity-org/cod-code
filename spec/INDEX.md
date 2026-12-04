@@ -6,6 +6,7 @@
 
 - **Purpose:** a buildable description of a coding-agent harness — an agent engine plus the hosts (terminal, desktop GUI, IDE, SDK) that embed it — expressed as behaviour, data shapes, constants, algorithms and rationale.
 - **Subject:** behaviour observed in a Claude Code CLI build (v2.1.309) and the Claude desktop app (v4.29.0) on macOS arm64.
+- **Desktop refresh (4 December 2026):** static inspection of installed build 18.35363.0 covers custom SSH worktree locations and preview configuration ([00 R6a, R8g and R8h](00-desktop-architecture.md#3-behavioural-requirements)) and worktree overlay candidates ([08 R8.3a](08-desktop-coding-features.md#38-worktrees)). These versioned observations establish behaviour in the inspected build. Release of first introduction and runtime rollout were unverified.
 - **Status of claims:** each requirement carries "Confidence: observed" (seen directly in shipped artifacts) or "Confidence: inferred".
 - **What it is not:** it contains no original code, prompt wording, internal identifiers or citations. Prompt fragments are described by purpose and required content only; implementers write their own text.
 

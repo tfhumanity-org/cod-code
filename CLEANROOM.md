@@ -28,6 +28,8 @@ Shipped binaries ──(local extraction, never committed)──► analysis not
 | Similarity audit | repo maintainer (dirty side) | everything | n/a | an automated 8-word-sequence comparison of `spec/` and `cleanroom/` against the original bundles; flagged prose (file plus the short matched word sequence, 9 sequences in total) was handed to a clean-side editor, who reworded those sentences |
 | Publication | repo maintainer | everything | n/a | copied `cleanroom/` in unmodified |
 
+The December 2026 Desktop refresh used static analysis of build 18.35363.0. The same maintainer inspected the extracted bundle, recorded private evidence and wrote the paraphrased updates to specs 00 and 08. The Python implementation was outside this refresh.
+
 ## Rules the spec obeys
 - No verbatim prompt, tool-description, error-message or code text from the original.
 - Prompts are described by purpose and required content, never restated.

@@ -37,6 +37,8 @@ A taste, from [the top 20](guide/README.md#the-top-20):
 
 [`spec/CHANGES-2.1.304-to-2.1.309.md`](spec/CHANGES-2.1.304-to-2.1.309.md) covers a smaller revision: CLI 2.1.309 and desktop 4.29.0, 39 changes. The CLI kept failing closed at hand-offs (a sandbox that produced no confinement refuses the command, teammates that can't inherit a deny rule don't start), stopped granting trust by name (local MCP servers imitating connectors lose every auto-approval), and matched retries and optimisations to what the endpoint or tool can safely support. The desktop 4.x bump is infrastructure: a memory-aware engine governor, a faster and verified worktree pipeline, and heavy work split into named services.
 
+The [December 2026 Desktop refresh](spec/INDEX.md#what-this-specification-set-is) adds findings from Claude Desktop 18.35363.0 on custom SSH worktree locations, worktree overlays, and preview configuration.
+
 ## Poke through the clean-room harness
 
 ```bash
